@@ -24,7 +24,8 @@ interests) — talk to him as both.
 - `jazzhand/scene.py` — builds piano + left/right Shadow Hands from Menagerie
   (vendored in `third_party/shadow_hand`) via `MjSpec.attach`, each on an x/y/z
   carriage with position actuators. Hand bodies gravity-compensated. Fingertip
-  sites `{rh,lh}_{th,ff,mf,rf,lf}tip`. Cameras: player, side, top.
+  sites `{rh,lh}_{th,ff,mf,rf,lf}tip`. Cameras: player, side, top, plus free-camera
+  presets `hands` (3/4 from the far side; default for renders) and `hands_front`.
   **`spec.compiler.degree = False` is required** (MjSpec defaults to degrees).
 - `jazzhand/ik.py` — actuator-space IK (finite-diff Jacobian, damped LS with a
   relaxed-hand prior) + `plan_chord`: brute-forces every finger assignment and

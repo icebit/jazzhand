@@ -30,6 +30,26 @@ MOUNT_Y = -0.29
 MOUNT_Z = 0.075
 SLIDE_RANGES = {"x": (-0.60, 0.60), "y": (-0.10, 0.08), "z": (-0.04, 0.06)}
 
+# Free-camera presets (lookat, distance, azimuth deg, elevation deg) for renders,
+# alongside the model's fixed cameras. "hands" is a 3/4 view from the far side
+# of the piano: fingers, which keys are down, and the forearm mounts out of the
+# way (low notes appear on the right).
+CAMERA_PRESETS = {
+    "hands": ([-0.02, 0.04, 0.03], 0.60, -55, -42),
+    "hands_front": ([-0.02, 0.04, 0.03], 0.55, -90, -55),
+}
+
+
+def camera(name):
+    """A model camera name, or a preset turned into an mjvCamera."""
+    if name not in CAMERA_PRESETS:
+        return name
+    lookat, dist, az, el = CAMERA_PRESETS[name]
+    cam = mujoco.MjvCamera()
+    cam.lookat[:] = lookat
+    cam.distance, cam.azimuth, cam.elevation = dist, az, el
+    return cam
+
 
 @dataclass
 class Scene:

@@ -46,7 +46,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="out/demo_voicings.mp4")
     ap.add_argument("--bpm", type=float, default=96)
-    ap.add_argument("--camera", default="player")
+    ap.add_argument("--camera", default="hands",
+                    help="model camera (player/side/top) or preset (hands, hands_front)")
     ap.add_argument("--viewer", action="store_true")
     ap.add_argument("--teacher", action="store_true",
                     help="ignore practised voicings; play the raw IK plans")

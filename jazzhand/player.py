@@ -15,6 +15,7 @@ import numpy as np
 
 from . import audio, ik, piano
 from .scene import Scene
+from .scene import camera as scene_camera
 
 RELEASE_T = 0.05
 PRESS_T = 0.07
@@ -141,6 +142,7 @@ class Performance:
         if video_path:
             renderer = mujoco.Renderer(m, height, width)
             opt = mujoco.MjvOption()
+            cam = scene_camera(camera)
         down_prev = reader.down(d)
         onsets, events = {}, []
         next_frame = 0.0
@@ -159,7 +161,7 @@ class Performance:
                     events.append((n, t0, d.time, v))
             down_prev = down
             if renderer and d.time >= next_frame:
-                renderer.update_scene(d, camera=camera, scene_option=opt)
+                renderer.update_scene(d, camera=cam, scene_option=opt)
                 frames.append(renderer.render())
                 next_frame += 1.0 / fps
         for n, (t0, v) in onsets.items():
