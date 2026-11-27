@@ -38,14 +38,29 @@ interests) — talk to him as both.
   Charleston rhythm. `--viewer` for interactive.
 
 ## Current status / immediate next steps
-1. **Pressing works but is partial.** Holding the Dm9 RH voicing: A4 and C5 go
-   fully down; F4 (thumb) reaches ~24%, E5 (pinky) ~49%. Threshold is 50%.
-   Likely fixes, in order: raise finger position-actuator `kp`/`forcerange`
-   (Menagerie defaults kp≈1, ±1 N·m are weak for keys), push slide_z target a
-   bit lower when pressing, and/or lower key spring `SPRING_K`. Check
-   `qpos_spring` actually picks up `SPRING_PRELOAD` now that degrees are off.
-2. Re-run `scripts/demo_voicings.py`, iterate until score recall ≳ 0.9.
-   The first full render took ~3 min on 2 CPU cores.
+1. **Pressing fixed: demo recall 0.99 (76/77), precision 0.67.** Full render
+   ~30 s on an M-series Mac. Finger strength was never the issue (finger
+   actuators sat at ~2% of forcerange). What was wrong, and the fixes:
+   - The soft Menagerie wrist (kp 8–10) folded under key reaction force, so the
+     hand rocked on the first fingers to bottom out and lifted thumb/pinky off.
+     → wrist kp 60, carriage kp 4000 (`scene.py`). Stiff base, soft fingers.
+   - Tip sites were ~8 mm inside the phalanx; now on the measured skin contact
+     patch (left thumb mirrored). `ik.PAD_OFFSET` is the residual skin depth.
+   - Plan = touch pose (skin on keys) → press pose (whole-hand IK to
+     `PRESS_DEPTH`=22 mm below touch, past the keybed, so fingers stay loaded).
+   - IK tip y is a band along the key (`ik.key_target`), not a point: long
+     fingers land deeper than the thumb. That buys ~1 cm of span; white-key
+     band capped at front+3 cm so fingers stay clear of the black keys.
+   - Player: 0.8 s lead-in, joints initialised at the start pose, and the hand
+     arcs up (`TRAVEL_LIFT`) between voicings.
+   **Shadow Hand span is only ~a 7th** (thumb→5 ≈ 13–14 cm vs a human octave).
+2. **Remaining precision problem: neighbour keys brushed at onsets.** Mostly
+   the LH thumb grazing the key below (B3 under C4, E3 under F3), and the RH
+   pinky at full stretch (D5 when reaching for E5 in G13), plus a few black
+   keys. Fingers are ~16–17 mm wide on 22.4 mm keys, so there's ±3 mm of slack.
+   Ideas: a lateral-clearance term in the IK (distance from the finger mesh to
+   the neighbour keys), have the fingering cost reject plans with |x err| > 2 mm,
+   or let the RL policy learn it (this is exactly what the reward punishes).
 3. Build `jazzhand/env.py` (Gymnasium): one hand, task = press a chord from the
    current curriculum stage; obs = hand qpos/qvel, key depths in a window,
    target mask, fingertip-to-target vectors; action = delta ctrl; reward as

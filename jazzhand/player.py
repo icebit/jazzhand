@@ -18,6 +18,8 @@ from .scene import Scene
 
 RELEASE_T = 0.05
 PRESS_T = 0.07
+TRAVEL_LIFT = 0.025   # m, peak extra lift of the hand between voicings
+LEAD_IN = 0.8        # s of silence before beat 0 to get the hands into place
 
 
 @dataclass
@@ -34,9 +36,19 @@ def _smooth(a, b, s):
 
 
 class Performance:
-    def __init__(self, scene: Scene, hits: list[Hit], bpm: float = 100):
+    def __init__(self, scene: Scene, hits: list[Hit], bpm: float = 100,
+                 lead_in: float = LEAD_IN):
         self.scene, self.hits, self.bpm = scene, hits, bpm
         self.spb = 60.0 / bpm
+        self.lead_in = lead_in
+        self._plan()
+
+    def beat_time(self, beat: float) -> float:
+        """Simulation time (s) of a beat."""
+        return self.lead_in + beat * self.spb
+
+    def _plan(self):
+        scene, hits = self.scene, self.hits
         self.kin = {h: ik.HandKinematics(scene, h) for h in scene.hands}
         self.plans = []           # per hit: {hand: ChordPlan or None}
         prev = {h: None for h in scene.hands}
@@ -60,8 +72,8 @@ class Performance:
         idx = [i for i, p in enumerate(self.plans) if p[hand] is not None]
         if not idx:
             return hover_rest
-        starts = [self.hits[i].beat * self.spb for i in idx]
-        ends = [(self.hits[i].beat + self.hits[i].length) * self.spb for i in idx]
+        starts = [self.beat_time(self.hits[i].beat) for i in idx]
+        ends = [self.beat_time(self.hits[i].beat + self.hits[i].length) for i in idx]
         nxt = next((k for k, s in enumerate(starts) if s - PRESS_T > t), None)
         cur = max((k for k, s in enumerate(starts) if s - PRESS_T <= t), default=None)
         if cur is not None:
@@ -82,7 +94,15 @@ class Performance:
         target = self.plans[idx[nxt]][hand].u_hover
         t_arrive = starts[nxt] - PRESS_T
         span = max(t_arrive - t_free, 1e-3)
-        return _smooth(last, target, (t - t_free) / span)
+        s = np.clip((t - t_free) / span, 0, 1)
+        u = _smooth(last, target, s)
+        # arc the hand up over the keys while travelling (more for longer moves)
+        # so trailing fingers don't brush notes on the way
+        iz, ix = (kin.names.index(f"{hand}_A_slide_{a}") for a in "zx")
+        lift = min(TRAVEL_LIFT, 0.3 * abs(target[ix] - last[ix])
+                   + 0.2 * np.abs(target - last)[kin.reg < 0.1].max())
+        u[iz] = min(u[iz] + lift * np.sin(np.pi * s), kin.hi[iz])
+        return u
 
     def run(self, video_path: str | None = None, camera: str = "player",
             fps: int = 30, width: int = 1280, height: int = 720,
@@ -91,10 +111,16 @@ class Performance:
         d = mujoco.MjData(m)
         reader = piano.KeyReader(m, self.scene.layout)
         acts = {h: self.kin[h].acts for h in self.scene.hands}
-        # start every hand in its rest hover pose
+        # start every hand already *in* its rest hover pose (joints too, not
+        # just the targets), so it doesn't flop onto the keys at t=0
         for h in self.scene.hands:
-            d.ctrl[acts[h]] = self.control(h, 0.0)
-        end_t = max((x.beat + x.length) for x in self.hits) * self.spb + tail
+            u = self.control(h, 0.0)
+            d.ctrl[acts[h]] = u
+            for ui, entries in zip(u, self.kin[h].qmap):
+                for adr, c in entries:
+                    d.qpos[adr] = ui * c
+        mujoco.mj_forward(m, d)
+        end_t = self.beat_time(max(x.beat + x.length for x in self.hits)) + tail
         renderer = None
         frames = []
         if video_path:
@@ -134,7 +160,7 @@ class Performance:
         for hit, plan in zip(self.hits, self.plans):
             for h, p in plan.items():
                 if p is not None:
-                    wanted += [(n, hit.beat * self.spb) for n in p.notes]
+                    wanted += [(n, self.beat_time(hit.beat)) for n in p.notes]
         played = [(n, t0) for n, t0, _, _ in events]
         used = set()
         hits = 0

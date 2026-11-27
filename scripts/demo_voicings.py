@@ -8,7 +8,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-os.environ.setdefault("MUJOCO_GL", "egl")
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MUJOCO_GL", "egl")   # headless; macOS uses its default
 
 from jazzhand import piano, scene  # noqa: E402
 from jazzhand.player import Hit, Performance  # noqa: E402

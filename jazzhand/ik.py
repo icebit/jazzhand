@@ -20,9 +20,12 @@ import numpy as np
 from . import piano
 from .scene import FINGERS, Scene
 
-PRESS_DEPTH = 0.010      # how far below the key surface to aim a pressing tip
+PAD_OFFSET = 0.003       # tip site sits just inside the skin it presses with
+PRESS_DEPTH = 0.022      # press target below first contact (> key travel,
+                         # so the finger stays loaded on the keybed like a real press)
 HOVER_HEIGHT = 0.032     # lift above the press pose between chords
 CLEARANCE_Z = 0.050      # free fingers stay above this height
+TIP_WEIGHT = 8.0         # tip accuracy vs. the relaxed-hand prior
 
 
 class HandKinematics:
@@ -46,6 +49,10 @@ class HandKinematics:
                 self.qmap.append([(m.jnt_qposadr[j], 1.0 / num) for j in joints])
         self.tips = {f: scene.tip_site(hand, f) for f in FINGERS}
         self.names = [m.actuator(a).name for a in self.acts]
+        # actuator indices (into self.acts) owned by each finger
+        self.finger_idx = {f: np.array([i for i, n in enumerate(self.names)
+                                        if f"_A_{f.upper()}J" in n])
+                           for f in FINGERS}
         self.u_neutral = self._neutral()
         # per-actuator stiffness of the 'stay relaxed' prior: the arm (slides)
         # moves freely, the wrist prefers to stay straight
@@ -103,7 +110,13 @@ class HandKinematics:
         res = []
         for f in FINGERS:
             if f in targets:
-                res.extend(3.0 * (tips[f] - targets[f]))
+                # x and z are exact; y may land anywhere in a band along the
+                # key (long fingers play deeper than the thumb, like a pianist)
+                t = targets[f]
+                ylo, yhi = (t[1], t[1]) if len(t) == 3 else (t[3], t[4])
+                dy = tips[f][1] - np.clip(tips[f][1], ylo, yhi)
+                res.extend(TIP_WEIGHT * np.array(
+                    [tips[f][0] - t[0], dy, tips[f][2] - t[2]]))
             else:  # free finger: only penalise being too low
                 res.append(min(0.0, tips[f][2] - CLEARANCE_Z))
         return np.array(res)
@@ -128,10 +141,21 @@ class ChordPlan:
     u_press: np.ndarray
     u_hover: np.ndarray
     residual: float
+    u_touch: np.ndarray | None = None   # skin on the keys, before the press
 
     def describe(self) -> str:
         return " ".join(f"{piano.note_name(n)}:{f}"
                         for n, f in zip(self.notes, self.fingering))
+
+
+def key_target(key: piano.KeyInfo, dz: float) -> np.ndarray:
+    """IK target for a tip on this key: (x, y, z, y_min, y_max). The tip may
+    land anywhere in [y_min, y_max] along the key; white keys stop short of the
+    black keys so the finger doesn't clip them."""
+    p = key.press_point
+    lo = key.front_y + 0.012
+    hi = key.front_y + (0.065 if key.black else 0.030)
+    return np.array([p[0], p[1], p[2] + dz, lo, hi])
 
 
 def plan_chord(kin: HandKinematics, notes: list[int], u_prev=None) -> ChordPlan:
@@ -142,18 +166,20 @@ def plan_chord(kin: HandKinematics, notes: list[int], u_prev=None) -> ChordPlan:
     best = None
     ix = kin.names.index(f"{kin.hand}_A_slide_z")
     for combo in itertools.combinations(order, len(notes)):
-        targets = {}
-        for n, f in zip(notes, combo):
-            p = layout[n].press_point.copy()
-            p[2] -= PRESS_DEPTH
-            targets[f] = p
+        targets = {f: key_target(layout[n], PAD_OFFSET)   # skin touching the key
+                   for n, f in zip(notes, combo)}
         u, res = kin.solve(targets, u0=u_prev)
         # prefer fingerings that also stay near a relaxed hand
         cost = res + 0.002 * np.linalg.norm(u - kin.u_neutral)
         if best is None or cost < best[0]:
             best = (cost, list(combo), u, res)
-    _, fingering, u, res = best
-    u_hover = u.copy()
+    _, fingering, u_touch, res = best
+    # press: same assignment, whole-hand IK to below the key bottom. The stiff
+    # wrist/arm holds the shape; fingers that bottom out first just give at
+    # their (soft) joints instead of tipping the hand off the others.
+    targets = {f: key_target(layout[n], PAD_OFFSET - PRESS_DEPTH)
+               for n, f in zip(notes, fingering)}
+    u_press, _ = kin.solve(targets, u0=u_touch)
+    u_hover = u_touch.copy()
     u_hover[ix] = min(u_hover[ix] + HOVER_HEIGHT, kin.hi[ix])
-    # fingers that press also open slightly while hovering
-    return ChordPlan(kin.hand, notes, fingering, u, u_hover, res)
+    return ChordPlan(kin.hand, notes, fingering, u_press, u_hover, res, u_touch)

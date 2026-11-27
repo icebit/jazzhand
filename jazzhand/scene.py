@@ -77,13 +77,26 @@ def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
         act = spec.add_actuator(name=f"{hand}_A_slide_{axis}",
                                 target=f"{hand}_slide_{axis}",
                                 trntype=mujoco.mjtTrn.mjTRN_JOINT)
-        act.set_to_position(kp=800.0)
+        act.set_to_position(kp=4000.0, kv=150.0)
         act.ctrlrange = [lo, hi]
-        act.forcerange = [-200, 200]
+        act.forcerange = [-400, 400]
 
-    # fingertip sites on the pad of each distal phalanx
+    # the wrist is the pianist's stable base: Menagerie's wrist (kp 8-10) folds
+    # under the reaction force of a few keys and rocks the hand off the outer
+    # fingers. Stiffen it; fingers keep their soft defaults (they're the springs).
+    for name in ("WRJ1", "WRJ2"):
+        act = spec.actuator(f"{hand}_A_{name}")
+        act.gainprm[0] = 60.0
+        act.biasprm[1] = -60.0
+        act.forcerange = [-30, 30]
+
+    # fingertip sites on the skin patch that actually touches a key when the
+    # finger is curled (measured from the distal collision meshes), so IK aims
+    # the real contact point rather than the middle of the phalanx
     for f in FINGERS:
-        pos = [0, 0, 0.030] if f == "th" else [0, -0.003, 0.027]
+        # (the left thumb's mesh is mirrored in its local x)
+        th_x = 0.006 if side == "right" else -0.006
+        pos = [th_x, 0.004, 0.030] if f == "th" else [0, 0.003, 0.029]
         spec.body(f"{hand}_{f}distal").add_site(
             name=f"{hand}_{f}tip", pos=pos, size=[0.004, 0, 0],
             rgba=[1, 0.3, 0.2, 1], group=4)

@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .venv/
 journal/
+MUJOCO_LOG.TXT
+.DS_Store
+archive/
