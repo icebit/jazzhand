@@ -1,0 +1,6 @@
+mujoco>=3.3
+numpy
+gymnasium
+stable-baselines3
+imageio
+imageio-ffmpeg

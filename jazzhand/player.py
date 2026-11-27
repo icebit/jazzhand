@@ -1,0 +1,165 @@
+"""Scripted performer: plans each voicing with IK, then *plays it in physics*.
+
+Nothing here fakes the sound: notes are whatever keys the simulated fingers
+actually push past the threshold. This is the 'teacher' baseline that learned
+policies get compared against, and a quick way to audition voicings.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+
+from . import audio, ik, piano
+from .scene import Scene
+
+RELEASE_T = 0.05
+PRESS_T = 0.07
+
+
+@dataclass
+class Hit:
+    beat: float                 # start, in beats
+    length: float               # in beats
+    notes: dict                 # {"lh": [midi...], "rh": [midi...]}
+
+
+def _smooth(a, b, s):
+    s = np.clip(s, 0, 1)
+    s = s * s * (3 - 2 * s)
+    return a + (b - a) * s
+
+
+class Performance:
+    def __init__(self, scene: Scene, hits: list[Hit], bpm: float = 100):
+        self.scene, self.hits, self.bpm = scene, hits, bpm
+        self.spb = 60.0 / bpm
+        self.kin = {h: ik.HandKinematics(scene, h) for h in scene.hands}
+        self.plans = []           # per hit: {hand: ChordPlan or None}
+        prev = {h: None for h in scene.hands}
+        for hit in hits:
+            plan = {}
+            for h in scene.hands:
+                notes = hit.notes.get(h, [])
+                if notes:
+                    plan[h] = ik.plan_chord(self.kin[h], notes, prev[h])
+                    prev[h] = plan[h].u_press
+                else:
+                    plan[h] = None
+            self.plans.append(plan)
+
+    def control(self, hand: str, t: float) -> np.ndarray:
+        """Piecewise-smooth target for one hand at time t (seconds)."""
+        kin = self.kin[hand]
+        hover_rest = kin.u_neutral.copy()
+        hover_rest[kin.names.index(f"{hand}_A_slide_z")] += ik.HOVER_HEIGHT
+        # find the active / upcoming hit for this hand
+        idx = [i for i, p in enumerate(self.plans) if p[hand] is not None]
+        if not idx:
+            return hover_rest
+        starts = [self.hits[i].beat * self.spb for i in idx]
+        ends = [(self.hits[i].beat + self.hits[i].length) * self.spb for i in idx]
+        nxt = next((k for k, s in enumerate(starts) if s - PRESS_T > t), None)
+        cur = max((k for k, s in enumerate(starts) if s - PRESS_T <= t), default=None)
+        if cur is not None:
+            p = self.plans[idx[cur]][hand]
+            s, e = starts[cur], ends[cur]
+            if t < s:                                    # pressing down
+                return _smooth(p.u_hover, p.u_press, (t - (s - PRESS_T)) / PRESS_T)
+            if t < e:                                    # holding
+                return p.u_press
+            if t < e + RELEASE_T:                        # lifting
+                return _smooth(p.u_press, p.u_hover, (t - e) / RELEASE_T)
+            last = p.u_hover
+            t_free = e + RELEASE_T
+        else:
+            last, t_free = hover_rest, 0.0
+        if nxt is None:
+            return last
+        target = self.plans[idx[nxt]][hand].u_hover
+        t_arrive = starts[nxt] - PRESS_T
+        span = max(t_arrive - t_free, 1e-3)
+        return _smooth(last, target, (t - t_free) / span)
+
+    def run(self, video_path: str | None = None, camera: str = "player",
+            fps: int = 30, width: int = 1280, height: int = 720,
+            tail: float = 1.0):
+        m = self.scene.model
+        d = mujoco.MjData(m)
+        reader = piano.KeyReader(m, self.scene.layout)
+        acts = {h: self.kin[h].acts for h in self.scene.hands}
+        # start every hand in its rest hover pose
+        for h in self.scene.hands:
+            d.ctrl[acts[h]] = self.control(h, 0.0)
+        end_t = max((x.beat + x.length) for x in self.hits) * self.spb + tail
+        renderer = None
+        frames = []
+        if video_path:
+            renderer = mujoco.Renderer(m, height, width)
+            opt = mujoco.MjvOption()
+        down_prev = reader.down(d)
+        onsets, events = {}, []
+        next_frame = 0.0
+        while d.time < end_t:
+            for h in self.scene.hands:
+                d.ctrl[acts[h]] = self.control(h, d.time)
+            mujoco.mj_step(m, d)
+            down = reader.down(d)
+            for i in np.flatnonzero(down & ~down_prev):
+                vel = abs(d.qvel[m.jnt_dofadr[m.joint(f"keyj_{reader.midis[i]}").id]])
+                onsets[reader.midis[i]] = (d.time, min(1.0, vel / 0.8))
+            for i in np.flatnonzero(~down & down_prev):
+                n = int(reader.midis[i])
+                if n in onsets:
+                    t0, v = onsets.pop(n)
+                    events.append((n, t0, d.time, v))
+            down_prev = down
+            if renderer and d.time >= next_frame:
+                renderer.update_scene(d, camera=camera, scene_option=opt)
+                frames.append(renderer.render())
+                next_frame += 1.0 / fps
+        for n, (t0, v) in onsets.items():
+            events.append((n, t0, d.time, v))
+        events.sort(key=lambda e: e[1])
+        if video_path:
+            _write_av(video_path, frames, fps, events, d.time)
+        return events
+
+    def score(self, events, tol: float = 0.12) -> dict:
+        """Compare what the physics played with what was asked for."""
+        wanted = []
+        for hit, plan in zip(self.hits, self.plans):
+            for h, p in plan.items():
+                if p is not None:
+                    wanted += [(n, hit.beat * self.spb) for n in p.notes]
+        played = [(n, t0) for n, t0, _, _ in events]
+        used = set()
+        hits = 0
+        for n, t in wanted:
+            for j, (pn, pt) in enumerate(played):
+                if j not in used and pn == n and abs(pt - t) < tol:
+                    used.add(j)
+                    hits += 1
+                    break
+        wrong = len(played) - len(used)
+        return {"target_notes": len(wanted), "correct": hits, "extra": wrong,
+                "precision": hits / max(1, len(played)),
+                "recall": hits / max(1, len(wanted))}
+
+
+def _write_av(path, frames, fps, events, duration):
+    import imageio
+    import imageio_ffmpeg
+    silent = path + ".silent.mp4"
+    wav = path + ".wav"
+    imageio.mimwrite(silent, frames, fps=fps, codec="libx264", quality=8,
+                     macro_block_size=1)
+    audio.write_wav(wav, audio.render(events, duration))
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([ff, "-y", "-loglevel", "error", "-i", silent, "-i", wav,
+                    "-c:v", "copy", "-c:a", "aac", "-shortest", path], check=True)
+    os.remove(silent)
+    os.remove(wav)

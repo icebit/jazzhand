@@ -1,0 +1,146 @@
+"""Builds the full scene: piano + one or two Shadow Hands on movable carriages.
+
+Each hand is mounted on a 3-axis carriage (slide x along the keyboard, y in/out,
+z up/down) standing in for the pianist's arm. Hand bodies are gravity-compensated
+(the "arm" holds the hand's weight), so the policy spends effort on playing,
+not on holding itself up.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import mujoco
+import numpy as np
+
+from . import piano
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+MENAGERIE_HAND_DIR = os.environ.get(
+    "SHADOW_HAND_DIR",
+    os.path.join(_HERE, "..", "third_party", "shadow_hand"))
+
+# rotation taking the Menagerie hand frame (fingers +x, palm up) to
+# fingers pointing into the keys (+y) with the palm facing down.
+_HAND_QUAT = [0.0, np.sqrt(0.5), np.sqrt(0.5), 0.0]
+FINGERS = ["th", "ff", "mf", "rf", "lf"]          # thumb .. little finger
+FINGER_NUMBER = {"th": 1, "ff": 2, "mf": 3, "rf": 4, "lf": 5}
+
+MOUNT_Y = -0.29
+MOUNT_Z = 0.075
+SLIDE_RANGES = {"x": (-0.60, 0.60), "y": (-0.10, 0.08), "z": (-0.04, 0.06)}
+
+
+@dataclass
+class Scene:
+    model: mujoco.MjModel
+    layout: list[piano.KeyInfo]
+    hands: list[str]                       # e.g. ["rh"] or ["lh", "rh"]
+    home_x: dict = field(default_factory=dict)
+
+    def tip_site(self, hand: str, finger: str) -> int:
+        return self.model.site(f"{hand}_{finger}tip").id
+
+    def hand_actuators(self, hand: str) -> np.ndarray:
+        return np.array([i for i in range(self.model.nu)
+                         if self.model.actuator(i).name.startswith(hand + "_")])
+
+
+def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
+    hand = "rh" if side == "right" else "lh"
+    child = mujoco.MjSpec.from_file(
+        os.path.join(MENAGERIE_HAND_DIR, f"{side}_hand.xml"))
+    child.meshdir = os.path.join(MENAGERIE_HAND_DIR, "assets")
+    # both hands ship identically-named meshes/materials: namespace them
+    for mesh in child.meshes:
+        mesh.name = f"{hand}_{mesh.name}"
+    for mat in child.materials:
+        mat.name = f"{hand}_{mat.name}"
+    for g in child.geoms:
+        if g.meshname:
+            g.meshname = f"{hand}_{g.meshname}"
+        if g.material:
+            g.material = f"{hand}_{g.material}"
+
+    base = spec.worldbody.add_body(name=f"{hand}_carriage",
+                                   pos=[home_x, MOUNT_Y, MOUNT_Z])
+    for axis, vec in zip("xyz", np.eye(3)):
+        lo, hi = SLIDE_RANGES[axis]
+        base.add_joint(name=f"{hand}_slide_{axis}",
+                       type=mujoco.mjtJoint.mjJNT_SLIDE, axis=vec,
+                       range=[lo, hi], damping=80.0, armature=0.1)
+    frame = base.add_frame(quat=_HAND_QUAT)
+    spec.attach(child, frame=frame, prefix="")
+
+    for axis in "xyz":
+        lo, hi = SLIDE_RANGES[axis]
+        act = spec.add_actuator(name=f"{hand}_A_slide_{axis}",
+                                target=f"{hand}_slide_{axis}",
+                                trntype=mujoco.mjtTrn.mjTRN_JOINT)
+        act.set_to_position(kp=800.0)
+        act.ctrlrange = [lo, hi]
+        act.forcerange = [-200, 200]
+
+    # fingertip sites on the pad of each distal phalanx
+    for f in FINGERS:
+        pos = [0, 0, 0.030] if f == "th" else [0, -0.003, 0.027]
+        spec.body(f"{hand}_{f}distal").add_site(
+            name=f"{hand}_{f}tip", pos=pos, size=[0.004, 0, 0],
+            rgba=[1, 0.3, 0.2, 1], group=4)
+
+    for b in spec.bodies:
+        if b.name.startswith(hand + "_"):
+            b.gravcomp = 1.0
+
+
+def build(hands=("right",), lo: int = piano.LOWEST_MIDI,
+          hi: int = piano.HIGHEST_MIDI, home=None) -> Scene:
+    """hands: subset of ("left", "right"). home: dict side->x of carriage origin."""
+    home = home or {"right": 0.09, "left": -0.25}
+    spec = mujoco.MjSpec()
+    spec.modelname = "jazzhand"
+    spec.compiler.degree = False          # all angles below are radians
+    spec.option.timestep = 0.005
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.option.impratio = 10
+    spec.visual.global_.offwidth = 1920
+    spec.visual.global_.offheight = 1080
+    spec.visual.headlight.ambient = [0.35, 0.35, 0.35]
+    spec.visual.headlight.diffuse = [0.5, 0.5, 0.5]
+
+    spec.add_texture(name="sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+                     builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+                     rgb1=[0.22, 0.24, 0.30], rgb2=[0.02, 0.02, 0.03],
+                     width=512, height=512)
+    spec.add_texture(name="grid", type=mujoco.mjtTexture.mjTEXTURE_2D,
+                     builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+                     rgb1=[0.12, 0.12, 0.14], rgb2=[0.10, 0.10, 0.12],
+                     width=300, height=300)
+    floor_mat = spec.add_material(name="floor", reflectance=0.15,
+                                  texrepeat=[8, 8])
+    floor_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "grid"
+    spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE,
+                            size=[3, 3, 0.1], pos=[0, 0, -0.75],
+                            material="floor", contype=0, conaffinity=0)
+    spec.worldbody.add_light(pos=[0, -0.6, 1.2], dir=[0, 0.4, -1],
+                             diffuse=[0.7, 0.7, 0.7], castshadow=True)
+    spec.worldbody.add_light(pos=[0.8, 0.4, 0.9], dir=[-0.6, -0.3, -1],
+                             diffuse=[0.3, 0.3, 0.35], castshadow=False)
+
+    layout = piano.add_piano(spec, lo, hi)
+    order = [s for s in ("left", "right") if s in hands]
+    for side in order:
+        _add_hand(spec, side, home[side])
+
+    # cameras: over-the-shoulder, side profile, and a top-down "teaching" view
+    spec.worldbody.add_camera(name="player", pos=[0.05, -0.62, 0.42],
+                              xyaxes=[1, 0, 0, 0, 0.55, 0.835])
+    spec.worldbody.add_camera(name="side", pos=[0.55, -0.05, 0.16],
+                              xyaxes=[0.1, 1, 0, -0.18, 0.02, 1])
+    spec.worldbody.add_camera(name="top", pos=[0.05, 0.02, 0.65],
+                              xyaxes=[1, 0, 0, 0, 1, 0])
+
+    model = spec.compile()
+    return Scene(model, layout, ["lh" if s == "left" else "rh" for s in order],
+                 {("lh" if s == "left" else "rh"): home[s] for s in order})
