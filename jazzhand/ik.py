@@ -158,22 +158,31 @@ def key_target(key: piano.KeyInfo, dz: float) -> np.ndarray:
     return np.array([p[0], p[1], p[2] + dz, lo, hi])
 
 
-def plan_chord(kin: HandKinematics, notes: list[int], u_prev=None) -> ChordPlan:
-    """Choose a fingering + pose for up to 5 simultaneous notes."""
+def rank_fingerings(kin: HandKinematics, notes: list[int], u_prev=None):
+    """Every finger assignment (in keyboard order) for the notes, most
+    comfortable first: [(cost, fingering, u_touch, residual), ...]."""
     layout = {k.midi: k for k in kin.scene.layout}
     notes = sorted(notes)
     order = FINGERS if kin.hand == "rh" else FINGERS[::-1]   # low -> high
-    best = None
-    ix = kin.names.index(f"{kin.hand}_A_slide_z")
+    ranked = []
     for combo in itertools.combinations(order, len(notes)):
         targets = {f: key_target(layout[n], PAD_OFFSET)   # skin touching the key
                    for n, f in zip(notes, combo)}
         u, res = kin.solve(targets, u0=u_prev)
         # prefer fingerings that also stay near a relaxed hand
         cost = res + 0.002 * np.linalg.norm(u - kin.u_neutral)
-        if best is None or cost < best[0]:
-            best = (cost, list(combo), u, res)
-    _, fingering, u_touch, res = best
+        ranked.append((cost, list(combo), u, res))
+    return sorted(ranked, key=lambda r: r[0])
+
+
+def plan_chord(kin: HandKinematics, notes: list[int], u_prev=None,
+               choice: tuple | None = None) -> ChordPlan:
+    """Choose a fingering + pose for up to 5 simultaneous notes. `choice` is
+    an entry of rank_fingerings() to use instead of the most comfortable."""
+    layout = {k.midi: k for k in kin.scene.layout}
+    notes = sorted(notes)
+    ix = kin.names.index(f"{kin.hand}_A_slide_z")
+    _, fingering, u_touch, res = choice or rank_fingerings(kin, notes, u_prev)[0]
     # press: same assignment, whole-hand IK to below the key bottom. The stiff
     # wrist/arm holds the shape; fingers that bottom out first just give at
     # their (soft) joints instead of tipping the hand off the others.

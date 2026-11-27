@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 if sys.platform.startswith("linux"):
     os.environ.setdefault("MUJOCO_GL", "egl")   # headless; macOS uses its default
 
-from jazzhand import piano, scene  # noqa: E402
+from jazzhand import piano, practice, scene  # noqa: E402
 from jazzhand.player import Hit, Performance  # noqa: E402
 
 N = piano.name_to_midi
@@ -48,10 +48,15 @@ def main():
     ap.add_argument("--bpm", type=float, default=96)
     ap.add_argument("--camera", default="player")
     ap.add_argument("--viewer", action="store_true")
+    ap.add_argument("--teacher", action="store_true",
+                    help="ignore practised voicings; play the raw IK plans")
     args = ap.parse_args()
 
     sc = scene.build(hands=("left", "right"))
-    perf = Performance(sc, charleston(PROGRESSION), bpm=args.bpm)
+    lib_path = os.path.join(os.path.dirname(__file__), "..", "vocab",
+                            "library.json")
+    lib = None if args.teacher else practice.Library(lib_path)
+    perf = Performance(sc, charleston(PROGRESSION), bpm=args.bpm, library=lib)
     for name, p in zip(PROGRESSION, perf.plans[::2]):
         print(f"{name:7s} LH {p['lh'].describe():22s} RH {p['rh'].describe()}")
 

@@ -37,8 +37,11 @@ def _smooth(a, b, s):
 
 class Performance:
     def __init__(self, scene: Scene, hits: list[Hit], bpm: float = 100,
-                 lead_in: float = LEAD_IN):
+                 lead_in: float = LEAD_IN, library=None):
+        """library: a practice.Library. Voicings found there are played the
+        way they were practised; anything else falls back to the IK teacher."""
         self.scene, self.hits, self.bpm = scene, hits, bpm
+        self.library = library
         self.spb = 60.0 / bpm
         self.lead_in = lead_in
         self._plan()
@@ -52,12 +55,24 @@ class Performance:
         self.kin = {h: ik.HandKinematics(scene, h) for h in scene.hands}
         self.plans = []           # per hit: {hand: ChordPlan or None}
         prev = {h: None for h in scene.hands}
+        cache = {}
         for hit in hits:
             plan = {}
             for h in scene.hands:
                 notes = hit.notes.get(h, [])
+                key = (h, tuple(sorted(notes)))
+                practised = self.library.get(h, notes) if (
+                    notes and self.library) else None
+                if notes and key in cache:                 # same voicing again
+                    plan[h] = cache[key]
+                elif practised is not None:
+                    plan[h] = cache[key] = ik.ChordPlan(
+                        h, practised.notes, practised.fingering,
+                        np.array(practised.u_press), np.array(practised.u_hover),
+                        0.0)
+                elif notes:
+                    plan[h] = cache[key] = ik.plan_chord(self.kin[h], notes, prev[h])
                 if notes:
-                    plan[h] = ik.plan_chord(self.kin[h], notes, prev[h])
                     prev[h] = plan[h].u_press
                 else:
                     plan[h] = None
@@ -87,8 +102,8 @@ class Performance:
                 return _smooth(p.u_press, p.u_hover, (t - e) / RELEASE_T)
             last = p.u_hover
             t_free = e + RELEASE_T
-        else:
-            last, t_free = hover_rest, 0.0
+        else:   # before the first note: already waiting over the first voicing
+            return self.plans[idx[0]][hand].u_hover
         if nxt is None:
             return last
         target = self.plans[idx[nxt]][hand].u_hover

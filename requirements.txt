@@ -1,6 +1,7 @@
 mujoco>=3.3
 numpy
 gymnasium
+cma
 stable-baselines3
 imageio
 imageio-ffmpeg
