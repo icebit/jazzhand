@@ -249,4 +249,5 @@ class RecurrentPPO:
         trainer = cls(pol, device=device)
         trainer.opt.load_state_dict(ckpt["opt"])
         trainer.total_steps = ckpt.get("total_steps", 0)
+        trainer.meta = ckpt.get("meta", {})
         return trainer

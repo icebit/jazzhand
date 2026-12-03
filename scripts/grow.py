@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import subprocess
 import sys
 import time
 
@@ -34,6 +35,28 @@ from jazzhand import music, practice
 from jazzhand.agent import EmbodiedPolicy, PPOConfig, RecurrentPPO
 from jazzhand.embodied_env import EmbodiedJazzEnv, render_audition
 from jazzhand.vec_env import VecEmbodiedEnv
+
+
+def _git_short_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+        return out or "nogit"
+    except Exception:
+        return "nogit"
+
+
+def _update_latest_symlink(parent_dir: str, run_id: str) -> None:
+    os.makedirs(parent_dir, exist_ok=True)
+    link = os.path.join(parent_dir, "latest")
+    try:
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(run_id, link)
+    except OSError:
+        pass
 
 
 def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
@@ -102,11 +125,14 @@ def main():
     ap.add_argument("--no-render", action="store_true")
     ap.add_argument("--stochastic-audition", action="store_true",
                     help="sample noisy actions during audition renders")
-    ap.add_argument("--out-dir", type=str, default="out/maturation")
+    ap.add_argument("--run-name", type=str, default=None,
+                    help="folder name for this run (default: timestamp + git sha)")
+    ap.add_argument("--out-dir", type=str, default="out/runs")
     ap.add_argument("--ckpt-dir", type=str, default="checkpoints")
     ap.add_argument("--journal", type=str, default="journal/maturation.jsonl")
     args = ap.parse_args()
 
+    git_sha = _git_short_sha()
     audition_env = EmbodiedJazzEnv(
         hand="right", groove=args.groove,
         transcription=None, mode="discover",
@@ -121,15 +147,29 @@ def main():
     ) as envs:
         if args.resume:
             trainer = RecurrentPPO.load(args.resume, device=args.device)
-            start_day = 1
-            print(f"Resumed {args.resume} ({trainer.total_steps:,} steps) "
+            prev_meta = getattr(trainer, "meta", {}) or {}
+            start_day = int(prev_meta.get("day", 0)) + 1
+            run_id = (args.run_name or prev_meta.get("run")
+                      or os.path.basename(os.path.dirname(args.resume))
+                      or f"{time.strftime('%Y-%m-%d_%H%M')}_{git_sha}")
+            print(f"Resumed {args.resume} ({trainer.total_steps:,} steps) -> "
+                  f"run '{run_id}' starting at Day {start_day} "
                   f"with {args.envs} parallel workers")
         else:
             policy = EmbodiedPolicy(envs.obs_dim, envs.act_dim, hidden=256)
             trainer = RecurrentPPO(policy, PPOConfig(), device=args.device)
             start_day = 1
-            print(f"Starting fresh with {args.envs} parallel workers "
+            run_id = (args.run_name
+                      or f"{time.strftime('%Y-%m-%d_%H%M')}_{git_sha}")
+            print(f"Starting run '{run_id}' with {args.envs} parallel workers "
                   f"(obs={envs.obs_dim}, act={envs.act_dim})")
+
+        run_out_dir = os.path.join(args.out_dir, run_id)
+        run_ckpt_dir = os.path.join(args.ckpt_dir, run_id)
+        os.makedirs(run_out_dir, exist_ok=True)
+        os.makedirs(run_ckpt_dir, exist_ok=True)
+        _update_latest_symlink(args.out_dir, run_id)
+        _update_latest_symlink(args.ckpt_dir, run_id)
 
         # Default curriculum: shed transcriptions first, then open-ended discovery
         schedule = [
@@ -170,9 +210,11 @@ def main():
             elapsed = time.time() - t0
             sps = (n_updates * steps_per_update) / max(1e-3, elapsed)
 
-            ckpt_path = os.path.join(args.ckpt_dir, f"day_{day:03d}.pt")
-            trainer.save(ckpt_path, meta={"day": day, "mode": mode,
-                                          "groove": groove, "transcription": trans})
+            ckpt_path = os.path.join(run_ckpt_dir, f"day_{day:03d}.pt")
+            trainer.save(ckpt_path, meta={
+                "run": run_id, "commit": git_sha, "day": day,
+                "mode": mode, "groove": groove, "transcription": trans,
+            })
 
             # Always audition in FREE-PLAY discover mode over the standard groove
             audition_env.set_mode("discover", groove=args.groove, transcription=None)
@@ -187,7 +229,7 @@ def main():
                 aud = audition_env.metrics()
                 mp4 = None
             else:
-                mp4 = os.path.join(args.out_dir, f"day_{day:03d}.mp4")
+                mp4 = os.path.join(run_out_dir, f"day_{day:03d}.mp4")
                 aud = render_audition(
                     audition_env, make_policy_fn(trainer, deterministic=det_aud),
                     mp4, seed=100,
@@ -205,6 +247,8 @@ def main():
                 f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}"
             )
             practice.journal(args.journal, {
+                "run": run_id,
+                "commit": git_sha,
                 "day": day,
                 "mode": mode,
                 "groove": groove,
