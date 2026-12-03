@@ -1,14 +1,16 @@
 """Grow a jazz hand across practice days: transcription -> free-play discovery.
 
-Every "day" runs one block of practice (either shedding a transcription by
-repetition or improvising freely over a backing groove with the reference
-masked off), saves a checkpoint, renders a standardized audition MP4 with
-piano + upright bass + swing ride, and logs maturation metrics to
-`journal/maturation.jsonl`.
+Runs N simulated hands in parallel across your CPU cores, pools their
+experience into one unified recurrent policy, and after every practice "day"
+saves a checkpoint, renders a standardized free-play audition MP4 (piano +
+walking bass + swing ride), and appends metrics to `journal/maturation.jsonl`.
 
 Examples:
-    # Default 6-day curriculum: 2 days shedding transcriptions -> 4 days free play
+    # Default 6-day curriculum using parallel CPU cores
     python scripts/grow.py
+
+    # Longer growth run: 20 days x 64k steps (~1.3M steps, ~7 hours of piano!)
+    python scripts/grow.py --days 20 --steps-per-day 65536 --envs 6
 
     # Resume from a checkpoint and let it improvise freely on the Dorian vamp
     python scripts/grow.py --resume checkpoints/day_006.pt --mode discover --groove dorian_dm --days 5
@@ -20,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import json
 import os
 import sys
 import time
@@ -32,40 +33,39 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from jazzhand import music, practice
 from jazzhand.agent import EmbodiedPolicy, PPOConfig, RecurrentPPO
 from jazzhand.embodied_env import EmbodiedJazzEnv, render_audition
+from jazzhand.vec_env import VecEmbodiedEnv
 
 
-def collect_rollout(env: EmbodiedJazzEnv, trainer: RecurrentPPO, n_steps: int):
-    obs_buf = np.zeros((n_steps, env.obs_dim), dtype=np.float32)
-    act_buf = np.zeros((n_steps, env.act_dim), dtype=np.float32)
-    logp_buf = np.zeros(n_steps, dtype=np.float32)
-    rew_buf = np.zeros(n_steps, dtype=np.float32)
-    done_buf = np.zeros(n_steps, dtype=np.float32)
-    val_buf = np.zeros(n_steps, dtype=np.float32)
-
-    obs, _ = env.reset()
-    h = trainer.policy.init_hidden(1, trainer.device)
+def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
+                        steps_per_env: int, obs: np.ndarray, h):
+    N = envs.n_envs
+    obs_buf = np.zeros((steps_per_env, N, envs.obs_dim), dtype=np.float32)
+    act_buf = np.zeros((steps_per_env, N, envs.act_dim), dtype=np.float32)
+    logp_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    rew_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    done_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    val_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     ep_metrics = []
 
-    for t in range(n_steps):
-        a, logp, val, h = trainer.policy.act(obs, h, deterministic=False)
-        nxt_obs, rew, term, trunc, info = env.step(a)
-        done = term or trunc
+    for t in range(steps_per_env):
+        acts, logps, vals, h = trainer.policy.act_batch(obs, h, deterministic=False)
+        nxt_obs, rews, dones, infos = envs.step(acts)
         obs_buf[t] = obs
-        act_buf[t] = a
-        logp_buf[t] = logp
-        rew_buf[t] = rew
-        done_buf[t] = float(done)
-        val_buf[t] = val
+        act_buf[t] = acts
+        logp_buf[t] = logps
+        rew_buf[t] = rews
+        done_buf[t] = dones
+        val_buf[t] = vals
         obs = nxt_obs
-        if done:
-            if "metrics" in info:
-                ep_metrics.append(info["metrics"])
-            obs, _ = env.reset()
-            h = trainer.policy.init_hidden(1, trainer.device)
+        for i, d in enumerate(dones):
+            if d > 0.5:
+                h[:, i, :] = 0.0
+                if "metrics" in infos[i]:
+                    ep_metrics.append(infos[i]["metrics"])
 
-    _, _, last_val, _ = trainer.policy.act(obs, h, deterministic=True)
+    _, _, last_val, _ = trainer.policy.act_batch(obs, h, deterministic=True)
     return (obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf,
-            last_val, ep_metrics)
+            last_val, ep_metrics, obs, h)
 
 
 def make_policy_fn(trainer: RecurrentPPO, deterministic: bool = False):
@@ -81,13 +81,16 @@ def make_policy_fn(trainer: RecurrentPPO, deterministic: bool = False):
 
 
 def main():
+    default_envs = max(1, min(6, (os.cpu_count() or 4) - 2))
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=6,
                     help="number of practice days to run")
-    ap.add_argument("--steps-per-day", type=int, default=8192,
-                    help="50 Hz control steps per practice day")
-    ap.add_argument("--rollout", type=int, default=2048,
-                    help="steps per PPO update")
+    ap.add_argument("--steps-per-day", type=int, default=32768,
+                    help="total 50 Hz control steps per practice day across all envs")
+    ap.add_argument("--rollout-per-env", type=int, default=512,
+                    help="steps per worker before each PPO update")
+    ap.add_argument("--envs", type=int, default=default_envs,
+                    help=f"parallel MuJoCo workers (default: {default_envs})")
     ap.add_argument("--mode", choices=["curriculum", "transcribe", "discover"],
                     default="curriculum")
     ap.add_argument("--groove", choices=list(music.GROOVES), default="ii_v_i_c")
@@ -102,105 +105,115 @@ def main():
     ap.add_argument("--journal", type=str, default="journal/maturation.jsonl")
     args = ap.parse_args()
 
-    scorer = music.DiscoveryScorer()
-    env = EmbodiedJazzEnv(
-        hand="right", groove=args.groove,
-        transcription=args.transcription, mode="transcribe",
-        pyramidal=True, scorer=scorer,
-    )
     audition_env = EmbodiedJazzEnv(
         hand="right", groove=args.groove,
         transcription=None, mode="discover",
         pyramidal=False, scorer=music.DiscoveryScorer(),
     )
 
-    if args.resume:
-        trainer = RecurrentPPO.load(args.resume, device=args.device)
-        start_day = 1
-        print(f"Resumed {args.resume} ({trainer.total_steps:,} steps)")
-    else:
-        policy = EmbodiedPolicy(env.obs_dim, env.act_dim, hidden=256)
-        trainer = RecurrentPPO(policy, PPOConfig(), device=args.device)
-        start_day = 1
-
-    # Default curriculum: shed transcriptions first, then open-ended discovery
-    schedule = [
-        ("transcribe", "ii_v_i_c", "evans_comp"),
-        ("transcribe", "ii_v_i_c", "guide_line"),
-        ("discover",   "ii_v_i_c", None),
-        ("discover",   "ii_v_i_c", None),
-        ("discover",   "dorian_dm", None),
-        ("discover",   "ii_v_i_c", None),
-    ]
-
-    for d_idx in range(args.days):
-        day = start_day + d_idx
-        if args.mode == "curriculum":
-            mode, groove, trans = schedule[d_idx % len(schedule)]
+    with VecEmbodiedEnv(
+        n_envs=args.envs,
+        hand="right", groove=args.groove,
+        transcription=args.transcription, mode="transcribe",
+        pyramidal=True,
+    ) as envs:
+        if args.resume:
+            trainer = RecurrentPPO.load(args.resume, device=args.device)
+            start_day = 1
+            print(f"Resumed {args.resume} ({trainer.total_steps:,} steps) "
+                  f"with {args.envs} parallel workers")
         else:
-            mode = args.mode
-            groove = args.groove
-            trans = args.transcription if mode == "transcribe" else None
+            policy = EmbodiedPolicy(envs.obs_dim, envs.act_dim, hidden=256)
+            trainer = RecurrentPPO(policy, PPOConfig(), device=args.device)
+            start_day = 1
+            print(f"Starting fresh with {args.envs} parallel workers "
+                  f"(obs={envs.obs_dim}, act={envs.act_dim})")
 
-        env.set_mode(mode, groove=groove, transcription=trans)
-        t0 = time.time()
-        n_updates = max(1, args.steps_per_day // args.rollout)
-        stats = {}
-        day_metrics = []
-        for _ in range(n_updates):
-            rollout = collect_rollout(env, trainer, args.rollout)
-            stats = trainer.update(*rollout[:7])
-            day_metrics.extend(rollout[7])
+        # Default curriculum: shed transcriptions first, then open-ended discovery
+        schedule = [
+            ("transcribe", "ii_v_i_c", "evans_comp"),
+            ("transcribe", "ii_v_i_c", "guide_line"),
+            ("discover",   "ii_v_i_c", None),
+            ("discover",   "ii_v_i_c", None),
+            ("discover",   "dorian_dm", None),
+            ("discover",   "ii_v_i_c", None),
+        ]
 
-        elapsed = time.time() - t0
-        sps = (n_updates * args.rollout) / max(1e-3, elapsed)
+        steps_per_update = args.rollout_per_env * args.envs
 
-        ckpt_path = os.path.join(args.ckpt_dir, f"day_{day:03d}.pt")
-        trainer.save(ckpt_path, meta={"day": day, "mode": mode, "groove": groove,
-                                      "transcription": trans})
+        for d_idx in range(args.days):
+            day = start_day + d_idx
+            if args.mode == "curriculum":
+                mode, groove, trans = schedule[d_idx % len(schedule)]
+            else:
+                mode = args.mode
+                groove = args.groove
+                trans = args.transcription if mode == "transcribe" else None
 
-        # Always audition in FREE-PLAY discover mode over the standard groove
-        # so you can watch its improvisation mature day-by-day!
-        audition_env.set_mode("discover", groove=args.groove, transcription=None)
-        if args.no_render:
-            obs, _ = audition_env.reset(seed=100)
-            pfn = make_policy_fn(trainer, deterministic=False)
-            done = False
-            while not done:
-                obs, _, term, trunc, _ = audition_env.step(pfn(obs))
-                done = term or trunc
-            aud = audition_env.metrics()
-            mp4 = None
-        else:
-            mp4 = os.path.join(args.out_dir, f"day_{day:03d}.mp4")
-            aud = render_audition(
-                audition_env, make_policy_fn(trainer, deterministic=False),
-                mp4, seed=100,
+            envs.set_mode(mode, groove=groove, transcription=trans)
+            obs = envs.reset(base_seed=day * 1000)
+            h = trainer.policy.init_hidden(args.envs, trainer.device)
+
+            t0 = time.time()
+            n_updates = max(1, args.steps_per_day // steps_per_update)
+            stats = {}
+            day_metrics = []
+            for _ in range(n_updates):
+                out = collect_rollout_vec(
+                    envs, trainer, args.rollout_per_env, obs, h)
+                stats = trainer.update(*out[:7])
+                day_metrics.extend(out[7])
+                obs, h = out[8], out[9]
+
+            elapsed = time.time() - t0
+            sps = (n_updates * steps_per_update) / max(1e-3, elapsed)
+
+            ckpt_path = os.path.join(args.ckpt_dir, f"day_{day:03d}.pt")
+            trainer.save(ckpt_path, meta={"day": day, "mode": mode,
+                                          "groove": groove, "transcription": trans})
+
+            # Always audition in FREE-PLAY discover mode over the standard groove
+            audition_env.set_mode("discover", groove=args.groove, transcription=None)
+            if args.no_render:
+                a_obs, _ = audition_env.reset(seed=100)
+                pfn = make_policy_fn(trainer, deterministic=False)
+                done = False
+                while not done:
+                    a_obs, _, term, trunc, _ = audition_env.step(pfn(a_obs))
+                    done = term or trunc
+                aud = audition_env.metrics()
+                mp4 = None
+            else:
+                mp4 = os.path.join(args.out_dir, f"day_{day:03d}.mp4")
+                aud = render_audition(
+                    audition_env, make_policy_fn(trainer, deterministic=False),
+                    mp4, seed=100,
+                )
+
+            mean_rew = (float(np.mean([m.total_reward for m in day_metrics]))
+                        if day_metrics else 0.0)
+            print(
+                f"Day {day:03d} [{mode:10s} {trans or groove:10s}]  "
+                f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
+                f"train_rew={mean_rew:+.1f}  vf={stats.get('vf_loss', 0):.2f}  "
+                f"ent={stats.get('entropy', 0):.1f}  "
+                f"aud: onsets={aud.n_onsets} pitches={aud.unique_pitches} "
+                f"vel={aud.mean_velocity:.2f} res={aud.resolutions} "
+                f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}"
             )
-
-        mean_rew = (float(np.mean([m.total_reward for m in day_metrics]))
-                    if day_metrics else 0.0)
-        print(
-            f"Day {day:03d} [{mode:10s} {trans or groove:10s}]  "
-            f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
-            f"train_rew={mean_rew:+.1f}  "
-            f"audition: onsets={aud.n_onsets} pitches={aud.unique_pitches} "
-            f"vel={aud.mean_velocity:.2f} res={aud.resolutions} "
-            f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}"
-        )
-        practice.journal(args.journal, {
-            "day": day,
-            "mode": mode,
-            "groove": groove,
-            "transcription": trans,
-            "total_steps": trainer.total_steps,
-            "sps": round(sps, 1),
-            "train_reward": round(mean_rew, 3),
-            "ppo": stats,
-            "audition": dataclasses.asdict(aud),
-            "checkpoint": ckpt_path,
-            "video": mp4,
-        })
+            practice.journal(args.journal, {
+                "day": day,
+                "mode": mode,
+                "groove": groove,
+                "transcription": trans,
+                "total_steps": trainer.total_steps,
+                "sps": round(sps, 1),
+                "train_reward": round(mean_rew, 3),
+                "ppo": stats,
+                "audition": dataclasses.asdict(aud),
+                "checkpoint": ckpt_path,
+                "video": mp4,
+            })
 
 
 if __name__ == "__main__":
