@@ -95,6 +95,18 @@ class EmbodiedJazzEnv:
         self.act_names = [self.m.actuator(a).name for a in self.acts]
         self.lo_ctrl = self.m.actuator_ctrlrange[self.acts, 0].copy()
         self.hi_ctrl = self.m.actuator_ctrlrange[self.acts, 1].copy()
+        # Keep the carriage strictly over the active keyboard slice so the hand
+        # can never drift off the ends of the piano into a zero-effort dead zone.
+        home_x = self.scene.home_x[self.hand]
+        x_min = self.scene.layout[0].x - home_x + 0.02
+        x_max = self.scene.layout[-1].x - home_x - 0.02
+        for i, n in enumerate(self.act_names):
+            if n.endswith("slide_x"):
+                self.lo_ctrl[i] = max(self.lo_ctrl[i], x_min)
+                self.hi_ctrl[i] = min(self.hi_ctrl[i], x_max)
+            elif n.endswith("slide_z"):
+                self.lo_ctrl[i] = max(self.lo_ctrl[i], -0.035)
+                self.hi_ctrl[i] = min(self.hi_ctrl[i], 0.040)
         self.frange = np.maximum(1.0, np.abs(self.m.actuator_forcerange[self.acts, 1]))
         self.n_act = len(self.acts)
         self.n_keys = len(self.reader.midis)
@@ -113,15 +125,12 @@ class EmbodiedJazzEnv:
         self.tip_sites = [self.scene.tip_site(self.hand, f) for f in scene.FINGERS]
         self.key_pos = np.array([k.press_point for k in self.scene.layout], dtype=np.float64)
 
-        # Max per-step delta per actuator kind (at 50 Hz)
-        self.delta_scale = np.array([
-            0.018 if "slide" in n else
-            0.08 if ("roll" in n or "WRJ" in n) else
-            0.18
-            for n in self.act_names
-        ], dtype=np.float64)
-
+        # EMA-smoothed target control (alpha=0.28 at 50 Hz -> ~70 ms time constant):
+        # avoids integrator windup/drift while keeping arm & finger motion smooth.
+        self.ctrl_alpha = 0.28
         self.u_neutral = self._neutral_pose()
+        self.ctrl_mid = 0.5 * (self.lo_ctrl + self.hi_ctrl)
+        self.ctrl_half = 0.5 * (self.hi_ctrl - self.lo_ctrl)
         self.u_cur = self.u_neutral.copy()
         self.pedal = 0.0
         self.t = 0.0
@@ -175,7 +184,7 @@ class EmbodiedJazzEnv:
 
         # Small random starting jitter so the hand learns from varied postures
         u0 = self.u_neutral.copy()
-        jitter = self.rng.normal(0.0, 0.25, size=self.n_act) * self.delta_scale
+        jitter = self.rng.normal(0.0, 0.08, size=self.n_act) * self.ctrl_half
         u0 = np.clip(u0 + jitter, self.lo_ctrl, self.hi_ctrl)
         self.u_cur = u0
         self.d.ctrl[self.acts] = u0
@@ -267,10 +276,11 @@ class EmbodiedJazzEnv:
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        self.u_cur = np.clip(
-            self.u_cur + a[:self.n_act] * self.delta_scale,
+        u_target = np.clip(
+            self.u_neutral + a[:self.n_act] * self.ctrl_half,
             self.lo_ctrl, self.hi_ctrl,
         )
+        self.u_cur = self.u_cur + self.ctrl_alpha * (u_target - self.u_cur)
         self.pedal = float(0.5 * (a[-1] + 1.0))
         self.d.ctrl[self.acts] = self.u_cur
 
