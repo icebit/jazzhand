@@ -285,16 +285,22 @@ class DiscoveryScorer:
         self.novel_motifs: int = 0
 
     def step(self, onsets: list[tuple[int, float]], n_keys_down: int,
-             effort: float, groove: Groove, beat: float, dt_beats: float) -> float:
+             effort: float, groove: Groove, beat: float, dt_beats: float,
+             has_contact: bool = False) -> float:
         r = 0.0
         chord, _ = groove.chord_at(beat)
         chord_set = set(chord.chord_pcs)
         scale_set = set(chord.scale_pcs)
 
         # 1. Physical control: light effort cost; penalise mashing >4 keys at once
-        r -= 0.04 * effort
+        r -= 0.02 * effort
         if n_keys_down > 4:
             r -= 0.15 * (n_keys_down - 4)
+        # Anti-air-piano: tiny tactile grounding bonus + silence tax after 2 beats
+        if has_contact:
+            r += 0.008
+        if beat - self.last_onset_beat > 2.0:
+            r -= 0.015
 
         # Expire old unresolved tensions (>2 beats old)
         self.pending_tension = [(m, b) for m, b in self.pending_tension

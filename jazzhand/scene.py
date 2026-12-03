@@ -28,7 +28,7 @@ FINGER_NUMBER = {"th": 1, "ff": 2, "mf": 3, "rf": 4, "lf": 5}
 
 MOUNT_Y = -0.29
 MOUNT_Z = 0.075
-SLIDE_RANGES = {"x": (-0.60, 0.60), "y": (-0.10, 0.08), "z": (-0.04, 0.06)}
+SLIDE_RANGES = {"x": (-0.60, 0.60), "y": (-0.10, 0.08), "z": (-0.055, 0.06)}
 
 # Free-camera presets (lookat, distance, azimuth deg, elevation deg) for renders,
 # alongside the model's fixed cameras. "hands" is a 3/4 view from the far side

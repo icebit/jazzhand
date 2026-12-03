@@ -92,7 +92,8 @@ class EmbodiedPolicy(nn.Module):
             dist = Normal(mean, std)
             a = dist.sample()
             logp = dist.log_prob(a).sum(dim=-1)
-        a_np = np.clip(a.squeeze(0).squeeze(0).cpu().numpy(), -1.0, 1.0)
+        # Return unclipped sample so PPO logp matches; caller clips for env.step
+        a_np = a.squeeze(0).squeeze(0).cpu().numpy()
         return a_np, float(logp.item()), float(val.item()), hn
 
     @torch.no_grad()
@@ -109,7 +110,8 @@ class EmbodiedPolicy(nn.Module):
             dist = Normal(mean, std)
             a = dist.sample()
             logp = dist.log_prob(a).sum(dim=-1).squeeze(1)
-        a_np = np.clip(a.squeeze(1).cpu().numpy(), -1.0, 1.0)
+        # Keep unclipped sample for exact PPO importance ratios!
+        a_np = a.squeeze(1).cpu().numpy()
         return a_np, logp.cpu().numpy(), val.squeeze(1).cpu().numpy(), hn
 
     def init_hidden(self, batch_size: int = 1, device=None) -> torch.Tensor:
@@ -202,7 +204,7 @@ class RecurrentPPO:
                 new_logp = dist.log_prob(act_c[idx]).sum(dim=-1)
                 ent = dist.entropy().sum(dim=-1).mean()
 
-                ratio = torch.exp(new_logp - logp_c[idx])
+                ratio = torch.exp(torch.clamp(new_logp - logp_c[idx], -10.0, 10.0))
                 s1 = ratio * adv_c[idx]
                 s2 = torch.clamp(ratio, 1 - self.cfg.clip_eps,
                                  1 + self.cfg.clip_eps) * adv_c[idx]

@@ -105,8 +105,8 @@ class EmbodiedJazzEnv:
                 self.lo_ctrl[i] = max(self.lo_ctrl[i], x_min)
                 self.hi_ctrl[i] = min(self.hi_ctrl[i], x_max)
             elif n.endswith("slide_z"):
-                self.lo_ctrl[i] = max(self.lo_ctrl[i], -0.035)
-                self.hi_ctrl[i] = min(self.hi_ctrl[i], 0.040)
+                self.lo_ctrl[i] = max(self.lo_ctrl[i], -0.015)
+                self.hi_ctrl[i] = min(self.hi_ctrl[i], 0.048)
         self.frange = np.maximum(1.0, np.abs(self.m.actuator_forcerange[self.acts, 1]))
         self.n_act = len(self.acts)
         self.n_keys = len(self.reader.midis)
@@ -155,7 +155,7 @@ class EmbodiedJazzEnv:
         u = np.zeros(self.n_act, dtype=np.float64)
         for i, n in enumerate(self.act_names):
             if n.endswith("slide_z"):
-                u[i] = 0.015
+                u[i] = 0.034
             elif n.endswith("J3"):
                 u[i] = 0.55
             elif n.endswith("J0"):
@@ -244,10 +244,10 @@ class EmbodiedJazzEnv:
 
         # Dense key-depth tracking: push target keys down, keep non-targets up
         if np.any(target_mask):
-            r += 0.35 * float(np.mean(depths[target_mask]))
+            r += 0.65 * float(np.mean(depths[target_mask]))
         wrong_depth = depths[~target_mask]
         if len(wrong_depth):
-            r -= 0.25 * float(np.sum(np.clip(wrong_depth - 0.15, 0.0, 1.0)))
+            r -= 0.08 * float(np.sum(np.clip(wrong_depth - 0.15, 0.0, 1.0)))
 
         # Onset match + velocity closeness
         idx_map = {int(m): i for i, m in enumerate(self.reader.midis)}
@@ -258,9 +258,9 @@ class EmbodiedJazzEnv:
             if active[idx] > 0.01 or upcoming[idx] > 0.55:
                 target_v = active[idx] if active[idx] > 0.01 else 0.7
                 v_bonus = 1.0 - abs(vel - target_v)
-                r += 0.8 + 0.4 * float(v_bonus)
+                r += 1.5 + 0.5 * float(v_bonus)
             else:
-                r -= 0.45
+                r -= 0.25
 
         # Gentle proximity shaping toward active/imminent keys so transcription
         # learns without any IK teacher or fingering labels
@@ -305,8 +305,10 @@ class EmbodiedJazzEnv:
             reward = self._transcribe_reward(onsets, effort)
         else:
             n_down = int(np.sum(self.tracker.is_down))
+            has_contact = bool(self.tactile.read(self.d)[:, 2].max() > 0.01)
             reward = self.scorer.step(
-                onsets, n_down, effort, self.groove, self.beat, dt_beats)
+                onsets, n_down, effort, self.groove, self.beat, dt_beats,
+                has_contact=has_contact)
 
         self._ep_reward += reward
         truncated = self.beat >= self.episode_beats
