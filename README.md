@@ -1,36 +1,41 @@
 # jazzhand
 
-A simulated robot hand at a piano that learns jazz by practicing.
+A simulated Shadow Hand at a piano in MuJoCo that learns to play jazz by practicing.
 
-Two Shadow Hands sit at a physically simulated 88-key piano in MuJoCo. Notes are
-whatever keys the fingers actually push down, so wrong notes, missed notes and
-clumsy fingering all come from the physics.
+Nothing here fakes the sound — notes, timing, and velocity come from whatever keys the fingers physically push down. The goal is to treat ideation and execution as one continuous act rather than a MIDI generator driving robot servos: let the hand shed a few transcriptions by repetition, then turn it loose over a backing track to improvise and see where it goes.
 
 ## Quick start
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-mjpython scripts/demo_voicings.py --viewer     # macOS interactive viewer
+
+# Scripted / practised ii-V-I-VI demo
+mjpython scripts/demo_voicings.py --viewer
 python scripts/demo_voicings.py --out out/demo.mp4
+
+# Grow an embodied hand (transcriptions -> free play, saves clips + checkpoints)
+python scripts/grow.py
 ```
 
 ## Layout
 
 | path | what |
 |---|---|
-| `jazzhand/piano.py` | procedural 88-key piano, key-state reader |
-| `jazzhand/scene.py` | piano + Shadow Hands on arm carriages |
-| `jazzhand/ik.py` | actuator-space IK + physics-aware fingering search |
-| `jazzhand/player.py` | scripted performer, onset detection, scoring, A/V render |
-| `jazzhand/audio.py` | small synth for renders |
-| `scripts/demo_voicings.py` | ii-V-I-VI, LH shells + RH rootless, Charleston comp |
+| `jazzhand/piano.py` | 88-key hinged piano, strike velocity, sustain/decay tracker |
+| `jazzhand/scene.py` | piano + Shadow Hand(s) on arm carriages + tactile contacts |
+| `jazzhand/music.py` | backing grooves (bass + ride), transcriptions, discovery reward |
+| `jazzhand/embodied_env.py` | unified 50 Hz env (`transcribe` and `discover` modes) |
+| `jazzhand/agent.py` | recurrent GRU-PPO policy |
+| `jazzhand/ik.py`, `practice.py`, `player.py` | IK baseline, CMA-ES voicing practice, scripted performer |
+| `jazzhand/audio.py` | small additive synth for renders |
+| `scripts/grow.py` | multi-day training + audition clips (`out/maturation/`) |
+| `scripts/demo_voicings.py`, `practice.py`, `score_demo.py` | voicing demo and CMA-ES practice scripts |
 | `third_party/shadow_hand` | MuJoCo Menagerie Shadow Hand (Apache-2.0) |
 
-## Roadmap
+## Where it's headed
 
-1. Scripted teacher plays voicings cleanly (in progress)
-2. Gymnasium env + PPO: the hand practices chords by itself
-3. Practice journal: a checkpoint, clip and metrics after every session
-4. Curriculum through jazz vocabulary, a critic, the player's own ratings, and a novelty bonus
-5. MJX for massively parallel practice; Blender renders
+- Shed short jazz transcriptions by repetition, then improvise freely over grooves with the reference turned off
+- Track maturation across checkpoints and audition clips in `journal/`
+- Scale up physics throughput (multi-core locally, MuJoCo Warp on GPU later)
+- Blender export for renders
