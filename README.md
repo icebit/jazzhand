@@ -2,8 +2,6 @@
 
 A simulated Shadow Hand at a piano in MuJoCo that learns to play jazz by practicing.
 
-Nothing here fakes the sound — notes, timing, and velocity come from whatever keys the fingers physically push down. The goal is to treat ideation and execution as one continuous act rather than a MIDI generator driving robot servos: let the hand shed a few transcriptions by repetition, then turn it loose over a backing track to improvise and see where it goes.
-
 ## Quick start
 
 ```bash
@@ -32,10 +30,3 @@ python scripts/grow.py
 | `scripts/grow.py` | multi-day training + audition clips (`out/maturation/`) |
 | `scripts/demo_voicings.py`, `practice.py`, `score_demo.py` | voicing demo and CMA-ES practice scripts |
 | `third_party/shadow_hand` | MuJoCo Menagerie Shadow Hand (Apache-2.0) |
-
-## Where it's headed
-
-- Shed short jazz transcriptions by repetition, then improvise freely over grooves with the reference turned off
-- Track maturation across checkpoints and audition clips in `journal/`
-- Scale up physics throughput (multi-core locally, MuJoCo Warp on GPU later)
-- Blender export for renders
