@@ -165,8 +165,8 @@ class KeyReader:
 
     def velocity(self, data: mujoco.MjData) -> np.ndarray:
         """Normalised downward angular speed of every key in [0, 1]."""
-        # ~0.35 rad/s at the hinge corresponds to a strong forte strike
-        return np.clip(data.qvel[self.vadr] / 0.35, 0.0, 1.0)
+        # ~1.8 rad/s at the hinge corresponds to a strong forte strike
+        return np.clip(data.qvel[self.vadr] / 1.8, 0.0, 1.0)
 
     def down(self, data: mujoco.MjData) -> np.ndarray:
         return data.qpos[self.qadr] > self.threshold

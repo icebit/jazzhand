@@ -278,6 +278,8 @@ class DiscoveryScorer:
     def reset_episode(self) -> None:
         self.pending_tension: list[tuple[int, float]] = []  # (midi, beat)
         self.recent_notes: deque[tuple[int, float]] = deque(maxlen=16)
+        self.onset_beats: deque[float] = deque()
+        self.last_key_beat: dict[int, float] = {}
         self.ep_motifs: Counter = Counter()
         self.last_onset_beat: float = -10.0
         self.onset_count: int = 0
@@ -321,12 +323,26 @@ class DiscoveryScorer:
         grid_dist = min(abs(frac - g) for g in (0.0, 0.5, SWING_RATIO, 1.0))
         pocket = float(np.exp(-(grid_dist / 0.10) ** 2))
 
+        # Rolling 2-beat density cap: >6 onsets in 2 beats earns no extra reward
+        while self.onset_beats and beat - self.onset_beats[0] > 2.0:
+            self.onset_beats.popleft()
+
         # Space / breath: spamming faster than 16th notes gets damped
         gap = beat - self.last_onset_beat
-        breath_mult = 1.0 if gap >= 0.22 else 0.25
+        breath_mult = 1.0 if gap >= 0.25 else 0.15
 
         for midi, vel in onsets:
             self.onset_count += 1
+            # Kill same-key rapid finger-vibration chatter (<0.28 beats)
+            prev_kb = self.last_key_beat.get(midi, -10.0)
+            self.last_key_beat[midi] = beat
+            if beat - prev_kb < 0.28:
+                r -= 0.10
+                continue
+            if len(self.onset_beats) >= 6:
+                # Too dense — take a breath before earning more onset reward
+                continue
+            self.onset_beats.append(beat)
             pc = midi % 12
 
             # Clean intentional touch (neither ghost-brush nor max slam)

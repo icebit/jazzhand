@@ -125,16 +125,18 @@ class EmbodiedJazzEnv:
         self.tip_sites = [self.scene.tip_site(self.hand, f) for f in scene.FINGERS]
         self.key_pos = np.array([k.press_point for k in self.scene.layout], dtype=np.float64)
 
-        # EMA-smoothed target control (alpha=0.28 at 50 Hz -> ~70 ms time constant):
+        # EMA-smoothed target control (alpha=0.20 at 50 Hz -> ~100 ms time constant):
         # avoids integrator windup/drift while keeping arm & finger motion smooth.
-        self.ctrl_alpha = 0.28
+        self.ctrl_alpha = 0.20
         self.u_neutral = self._neutral_pose()
         self.ctrl_mid = 0.5 * (self.lo_ctrl + self.hi_ctrl)
         self.ctrl_half = 0.5 * (self.hi_ctrl - self.lo_ctrl)
         self.u_cur = self.u_neutral.copy()
+        self.prev_action = np.zeros(self.n_act + 1, dtype=np.float64)
         self.pedal = 0.0
         self.t = 0.0
         self.beat = 0.0
+        self.prev_action[:] = 0.0
         self._efforts: list[float] = []
         self._velocities: list[float] = []
         self._pitches: set[int] = set()
@@ -199,6 +201,7 @@ class EmbodiedJazzEnv:
         self.pedal = 0.0
         self.t = 0.0
         self.beat = 0.0
+        self.prev_action[:] = 0.0
         self._efforts.clear()
         self._velocities.clear()
         self._pitches.clear()
@@ -309,6 +312,11 @@ class EmbodiedJazzEnv:
             reward = self.scorer.step(
                 onsets, n_down, effort, self.groove, self.beat, dt_beats,
                 has_contact=has_contact)
+
+        # Penalise high-frequency action jitter/shaking so gestures stay fluid
+        jerk = float(np.mean((a - self.prev_action) ** 2))
+        reward -= 0.08 * jerk
+        self.prev_action = a.copy()
 
         self._ep_reward += reward
         truncated = self.beat >= self.episode_beats

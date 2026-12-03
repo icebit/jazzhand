@@ -100,6 +100,8 @@ def main():
                     help="checkpoint .pt to resume from")
     ap.add_argument("--device", type=str, default="cpu")
     ap.add_argument("--no-render", action="store_true")
+    ap.add_argument("--stochastic-audition", action="store_true",
+                    help="sample noisy actions during audition renders")
     ap.add_argument("--out-dir", type=str, default="out/maturation")
     ap.add_argument("--ckpt-dir", type=str, default="checkpoints")
     ap.add_argument("--journal", type=str, default="journal/maturation.jsonl")
@@ -174,9 +176,10 @@ def main():
 
             # Always audition in FREE-PLAY discover mode over the standard groove
             audition_env.set_mode("discover", groove=args.groove, transcription=None)
+            det_aud = not args.stochastic_audition
             if args.no_render:
                 a_obs, _ = audition_env.reset(seed=100)
-                pfn = make_policy_fn(trainer, deterministic=False)
+                pfn = make_policy_fn(trainer, deterministic=det_aud)
                 done = False
                 while not done:
                     a_obs, _, term, trunc, _ = audition_env.step(pfn(a_obs))
@@ -186,7 +189,7 @@ def main():
             else:
                 mp4 = os.path.join(args.out_dir, f"day_{day:03d}.mp4")
                 aud = render_audition(
-                    audition_env, make_policy_fn(trainer, deterministic=False),
+                    audition_env, make_policy_fn(trainer, deterministic=det_aud),
                     mp4, seed=100,
                 )
 
