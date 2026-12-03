@@ -1,0 +1,383 @@
+"""Unified embodied piano environment: ideation and execution in one loop.
+
+No symbolic planner, no IK tracker, no fingering labels. One continuous
+sensorimotor policy runs at 50 Hz in two seamlessly switchable modes that
+share the exact same observation and action space:
+
+  - mode="transcribe": a reference phrase plays into the `ref` channel; the
+    hand repeats it until those physical gestures and touch patterns bake
+    into its weights.
+  - mode="discover":   the `ref` channel is masked to zero (`has_ref=0`);
+    the hand improvises freely over the live backing band under the
+    three-force DiscoveryScorer (Control + Musical Gravity + Boredom/Novelty),
+    carrying the muscle-memory history of its transcriptions into free play.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+
+from . import audio, music, piano, scene
+
+try:
+    import gymnasium as gym
+    from gymnasium import spaces
+    _HAS_GYM = True
+except ImportError:
+    _HAS_GYM = False
+
+
+DEFAULT_LO = 53   # F3
+DEFAULT_HI = 84   # C6 (32 keys = 2.5+ octaves)
+CONTROL_SUBSTEPS = 4   # 4 * 5ms = 20ms (50 Hz control)
+
+
+@dataclass
+class EpisodeMetrics:
+    mode: str
+    groove: str
+    transcription: str | None
+    total_reward: float
+    n_onsets: int
+    unique_pitches: int
+    mean_velocity: float
+    resolutions: int
+    novel_motifs: int
+    mean_effort: float
+
+
+class EmbodiedJazzEnv:
+    """Gymnasium-compatible unified embodied jazz piano environment."""
+
+    def __init__(
+        self,
+        hand: str = "right",
+        lo: int = DEFAULT_LO,
+        hi: int = DEFAULT_HI,
+        groove: str = "ii_v_i_c",
+        transcription: str | None = "evans_comp",
+        mode: str = "discover",
+        episode_beats: float = 16.0,
+        pyramidal: bool = True,
+        scorer: music.DiscoveryScorer | None = None,
+        seed: int = 0,
+    ):
+        assert mode in ("transcribe", "discover")
+        self.side = hand
+        self.hand = "rh" if hand == "right" else "lh"
+        self.lo, self.hi = lo, hi
+        self.mode = mode
+        self.episode_beats = episode_beats
+        self.groove = music.GROOVES[groove]
+        self.transcription = (music.TRANSCRIPTIONS[transcription]
+                              if transcription is not None else None)
+        self.scorer = scorer if scorer is not None else music.DiscoveryScorer()
+        self.rng = np.random.default_rng(seed)
+
+        self.scene = scene.build(
+            hands=(hand,), lo=lo, hi=hi,
+            home={hand: 0.08 if hand == "right" else -0.22},
+            forearm_roll=True, pyramidal=pyramidal,
+        )
+        self.m = self.scene.model
+        self.d = mujoco.MjData(self.m)
+        self.dt = self.m.opt.timestep * CONTROL_SUBSTEPS
+
+        self.reader = piano.KeyReader(self.m, self.scene.layout)
+        self.tracker = piano.KeyTracker(self.reader)
+        self.tactile = scene.TactileReader(self.scene, self.hand)
+
+        self.acts = self.scene.hand_actuators(self.hand)
+        self.act_names = [self.m.actuator(a).name for a in self.acts]
+        self.lo_ctrl = self.m.actuator_ctrlrange[self.acts, 0].copy()
+        self.hi_ctrl = self.m.actuator_ctrlrange[self.acts, 1].copy()
+        self.frange = np.maximum(1.0, np.abs(self.m.actuator_forcerange[self.acts, 1]))
+        self.n_act = len(self.acts)
+        self.n_keys = len(self.reader.midis)
+
+        # Hand joint addresses for proprioception
+        self.hand_qadr = []
+        self.hand_vadr = []
+        for j in range(self.m.njnt):
+            name = self.m.joint(j).name
+            if name.startswith(self.hand + "_"):
+                self.hand_qadr.append(self.m.jnt_qposadr[j])
+                self.hand_vadr.append(self.m.jnt_dofadr[j])
+        self.hand_qadr = np.array(self.hand_qadr)
+        self.hand_vadr = np.array(self.hand_vadr)
+
+        self.tip_sites = [self.scene.tip_site(self.hand, f) for f in scene.FINGERS]
+        self.key_pos = np.array([k.press_point for k in self.scene.layout], dtype=np.float64)
+
+        # Max per-step delta per actuator kind (at 50 Hz)
+        self.delta_scale = np.array([
+            0.018 if "slide" in n else
+            0.08 if ("roll" in n or "WRJ" in n) else
+            0.18
+            for n in self.act_names
+        ], dtype=np.float64)
+
+        self.u_neutral = self._neutral_pose()
+        self.u_cur = self.u_neutral.copy()
+        self.pedal = 0.0
+        self.t = 0.0
+        self.beat = 0.0
+        self._efforts: list[float] = []
+        self._velocities: list[float] = []
+        self._pitches: set[int] = set()
+        self._ep_reward = 0.0
+
+        # Compute observation & action dimensions
+        sample_obs = self._obs()
+        self.obs_dim = int(sample_obs.shape[0])
+        self.act_dim = self.n_act + 1   # hand actuators + sustain pedal
+        if _HAS_GYM:
+            self.observation_space = spaces.Box(
+                -np.inf, np.inf, shape=(self.obs_dim,), dtype=np.float32)
+            self.action_space = spaces.Box(
+                -1.0, 1.0, shape=(self.act_dim,), dtype=np.float32)
+
+    def _neutral_pose(self) -> np.ndarray:
+        """Relaxed curved hand hovering just above the middle of its range."""
+        u = np.zeros(self.n_act, dtype=np.float64)
+        for i, n in enumerate(self.act_names):
+            if n.endswith("slide_z"):
+                u[i] = 0.015
+            elif n.endswith("J3"):
+                u[i] = 0.55
+            elif n.endswith("J0"):
+                u[i] = 0.90
+            elif n.endswith("THJ4"):
+                u[i] = 0.60
+            elif n.endswith("THJ5"):
+                u[i] = 0.30 if self.hand == "rh" else -0.30
+        return np.clip(u, self.lo_ctrl, self.hi_ctrl)
+
+    def set_mode(self, mode: str, groove: str | None = None,
+                 transcription: str | None = None) -> None:
+        assert mode in ("transcribe", "discover")
+        self.mode = mode
+        if groove is not None:
+            self.groove = music.GROOVES[groove]
+        if transcription is not None:
+            self.transcription = music.TRANSCRIPTIONS[transcription]
+
+    def reset(self, *, seed: int | None = None, options=None):
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        mujoco.mj_resetData(self.m, self.d)
+        self.tracker.reset()
+        self.scorer.reset_episode()
+
+        # Small random starting jitter so the hand learns from varied postures
+        u0 = self.u_neutral.copy()
+        jitter = self.rng.normal(0.0, 0.25, size=self.n_act) * self.delta_scale
+        u0 = np.clip(u0 + jitter, self.lo_ctrl, self.hi_ctrl)
+        self.u_cur = u0
+        self.d.ctrl[self.acts] = u0
+        # Place carriage near neutral immediately
+        for i, n in enumerate(self.act_names):
+            if "slide_" in n or n.endswith("_roll"):
+                jname = n.replace("_A_", "_")
+                jid = self.m.joint(jname).id
+                self.d.qpos[self.m.jnt_qposadr[jid]] = u0[i]
+        mujoco.mj_forward(self.m, self.d)
+
+        self.pedal = 0.0
+        self.t = 0.0
+        self.beat = 0.0
+        self._efforts.clear()
+        self._velocities.clear()
+        self._pitches.clear()
+        self._ep_reward = 0.0
+        return self._obs(), {}
+
+    def _obs(self) -> np.ndarray:
+        # 1. Proprioception
+        qpos = self.d.qpos[self.hand_qadr].astype(np.float32)
+        qvel = np.clip(self.d.qvel[self.hand_vadr] / 5.0, -3.0, 3.0).astype(np.float32)
+        u_norm = ((self.u_cur - self.lo_ctrl) /
+                  np.maximum(1e-4, self.hi_ctrl - self.lo_ctrl) * 2.0 - 1.0).astype(np.float32)
+        # 2. Tactile (5 fingers x 3)
+        tac = self.tactile.read(self.d).ravel()
+        # 3. Own instrument (key depths + currently sounding envelopes)
+        depths = self.reader.depth(self.d).astype(np.float32)
+        sounding = self.tracker.sounding.astype(np.float32)
+        # 4. Backing band ears (30 floats)
+        band = self.groove.obs_features(self.beat)
+        # 5. Reference transcription channel (zeroed in discover mode!)
+        if self.mode == "transcribe" and self.transcription is not None:
+            active, upcoming = self.transcription.target_roll(
+                self.beat, self.reader.midis, lookahead_beats=1.0)
+            has_ref = np.array([1.0], dtype=np.float32)
+        else:
+            active = np.zeros(self.n_keys, dtype=np.float32)
+            upcoming = np.zeros(self.n_keys, dtype=np.float32)
+            has_ref = np.array([0.0], dtype=np.float32)
+
+        return np.concatenate([
+            qpos, qvel, u_norm, np.array([self.pedal], dtype=np.float32),
+            tac, depths, sounding, band, has_ref, active, upcoming,
+        ])
+
+    def _transcribe_reward(self, onsets: list[tuple[int, float]],
+                           effort: float) -> float:
+        assert self.transcription is not None
+        active, upcoming = self.transcription.target_roll(
+            self.beat, self.reader.midis, lookahead_beats=0.8)
+        depths = self.reader.depth(self.d)
+        target_mask = active > 0.01
+        r = -0.05 * effort
+
+        # Dense key-depth tracking: push target keys down, keep non-targets up
+        if np.any(target_mask):
+            r += 0.35 * float(np.mean(depths[target_mask]))
+        wrong_depth = depths[~target_mask]
+        if len(wrong_depth):
+            r -= 0.25 * float(np.sum(np.clip(wrong_depth - 0.15, 0.0, 1.0)))
+
+        # Onset match + velocity closeness
+        idx_map = {int(m): i for i, m in enumerate(self.reader.midis)}
+        for midi, vel in onsets:
+            idx = idx_map.get(midi)
+            if idx is None:
+                continue
+            if active[idx] > 0.01 or upcoming[idx] > 0.55:
+                target_v = active[idx] if active[idx] > 0.01 else 0.7
+                v_bonus = 1.0 - abs(vel - target_v)
+                r += 0.8 + 0.4 * float(v_bonus)
+            else:
+                r -= 0.45
+
+        # Gentle proximity shaping toward active/imminent keys so transcription
+        # learns without any IK teacher or fingering labels
+        want_idx = np.flatnonzero((active > 0.01) | (upcoming > 0.4))
+        if len(want_idx):
+            tips = np.array([self.d.site_xpos[s] for s in self.tip_sites])
+            dists = np.linalg.norm(
+                tips[:, None, :] - self.key_pos[None, want_idx, :], axis=-1)
+            min_d = np.min(dists, axis=0)   # closest finger to each wanted key
+            r += 0.18 * float(np.mean(np.exp(-min_d / 0.045)))
+
+        return float(r)
+
+    def step(self, action: np.ndarray):
+        a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
+        self.u_cur = np.clip(
+            self.u_cur + a[:self.n_act] * self.delta_scale,
+            self.lo_ctrl, self.hi_ctrl,
+        )
+        self.pedal = float(0.5 * (a[-1] + 1.0))
+        self.d.ctrl[self.acts] = self.u_cur
+
+        onsets: list[tuple[int, float]] = []
+        sub_dt = self.m.opt.timestep
+        for _ in range(CONTROL_SUBSTEPS):
+            mujoco.mj_step(self.m, self.d)
+            self.t += sub_dt
+            onsets.extend(self.tracker.step(self.d, self.t, sub_dt, self.pedal))
+
+        spb = 60.0 / self.groove.bpm
+        dt_beats = self.dt / spb
+        self.beat = self.t / spb
+
+        effort = float(np.mean(np.abs(self.d.actuator_force[self.acts]) / self.frange))
+        self._efforts.append(effort)
+        for m, v in onsets:
+            self._pitches.add(m)
+            self._velocities.append(v)
+
+        if self.mode == "transcribe" and self.transcription is not None:
+            reward = self._transcribe_reward(onsets, effort)
+        else:
+            n_down = int(np.sum(self.tracker.is_down))
+            reward = self.scorer.step(
+                onsets, n_down, effort, self.groove, self.beat, dt_beats)
+
+        self._ep_reward += reward
+        truncated = self.beat >= self.episode_beats
+        terminated = False
+        info = {}
+        if truncated:
+            info["metrics"] = self.metrics()
+        return self._obs(), float(reward), terminated, truncated, info
+
+    def metrics(self) -> EpisodeMetrics:
+        return EpisodeMetrics(
+            mode=self.mode,
+            groove=self.groove.name,
+            transcription=(self.transcription.name
+                           if self.mode == "transcribe" and self.transcription
+                           else None),
+            total_reward=round(self._ep_reward, 3),
+            n_onsets=len(self._velocities),
+            unique_pitches=len(self._pitches),
+            mean_velocity=round(float(np.mean(self._velocities))
+                                if self._velocities else 0.0, 3),
+            resolutions=self.scorer.resolutions,
+            novel_motifs=self.scorer.novel_motifs,
+            mean_effort=round(float(np.mean(self._efforts))
+                              if self._efforts else 0.0, 3),
+        )
+
+
+def render_audition(
+    env: EmbodiedJazzEnv,
+    policy_fn,
+    out_mp4: str,
+    camera: str = "hands",
+    fps: int = 30,
+    width: int = 960,
+    height: int = 540,
+    seed: int = 0,
+) -> EpisodeMetrics:
+    """Roll out one audition episode, mix piano + backing band audio, render MP4."""
+    import imageio.v2 as imageio
+
+    obs, _ = env.reset(seed=seed)
+    renderer = mujoco.Renderer(env.m, height=height, width=width)
+    cam = scene.camera(camera)
+    frames = []
+    next_frame_t = 0.0
+    frame_dt = 1.0 / fps
+
+    done = False
+    while not done:
+        if env.t >= next_frame_t - 1e-6:
+            renderer.update_scene(env.d, camera=cam)
+            frames.append(renderer.render())
+            next_frame_t += frame_dt
+        action = policy_fn(obs)
+        obs, _, term, trunc, _ = env.step(action)
+        done = term or trunc
+    renderer.close()
+
+    events = env.tracker.flush(env.t)
+    duration = env.t
+    piano_wav = audio.render(events, duration)
+    band_wav = env.groove.render_backing(duration)
+    n = min(len(piano_wav), len(band_wav))
+    mix = np.tanh(1.1 * (0.78 * piano_wav[:n] + 0.55 * band_wav[:n])) * 0.85
+
+    os.makedirs(os.path.dirname(out_mp4) or ".", exist_ok=True)
+    tmp_vid = out_mp4 + ".vid.mp4"
+    tmp_wav = out_mp4 + ".wav"
+    imageio.mimsave(tmp_vid, frames, fps=fps, macro_block_size=1)
+    audio.write_wav(tmp_wav, mix)
+
+    res = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error",
+         "-i", tmp_vid, "-i", tmp_wav,
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4],
+        check=False,
+    )
+    if res.returncode == 0:
+        os.remove(tmp_vid)
+        os.remove(tmp_wav)
+    else:
+        os.replace(tmp_vid, out_mp4)
+    return env.metrics()

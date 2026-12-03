@@ -66,7 +66,8 @@ class Scene:
                          if self.model.actuator(i).name.startswith(hand + "_")])
 
 
-def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
+def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float,
+              forearm_roll: bool = False) -> None:
     hand = "rh" if side == "right" else "lh"
     child = mujoco.MjSpec.from_file(
         os.path.join(MENAGERIE_HAND_DIR, f"{side}_hand.xml"))
@@ -89,6 +90,11 @@ def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
         base.add_joint(name=f"{hand}_slide_{axis}",
                        type=mujoco.mjtJoint.mjJNT_SLIDE, axis=vec,
                        range=[lo, hi], damping=80.0, armature=0.1)
+    if forearm_roll:
+        # Forearm pronation/supination (roll around keyboard depth axis +y)
+        base.add_joint(name=f"{hand}_roll",
+                       type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0, 1, 0],
+                       range=[-0.6, 0.6], damping=4.0, armature=0.02)
     frame = base.add_frame(quat=_HAND_QUAT)
     spec.attach(child, frame=frame, prefix="")
 
@@ -100,6 +106,13 @@ def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
         act.set_to_position(kp=4000.0, kv=150.0)
         act.ctrlrange = [lo, hi]
         act.forcerange = [-400, 400]
+    if forearm_roll:
+        act = spec.add_actuator(name=f"{hand}_A_roll",
+                                target=f"{hand}_roll",
+                                trntype=mujoco.mjtTrn.mjTRN_JOINT)
+        act.set_to_position(kp=80.0, kv=8.0)
+        act.ctrlrange = [-0.6, 0.6]
+        act.forcerange = [-30, 30]
 
     # the wrist is the pianist's stable base: Menagerie's wrist (kp 8-10) folds
     # under the reaction force of a few keys and rocks the hand off the outer
@@ -127,7 +140,8 @@ def _add_hand(spec: mujoco.MjSpec, side: str, home_x: float) -> None:
 
 
 def build(hands=("right",), lo: int = piano.LOWEST_MIDI,
-          hi: int = piano.HIGHEST_MIDI, home=None) -> Scene:
+          hi: int = piano.HIGHEST_MIDI, home=None,
+          forearm_roll: bool = False, pyramidal: bool = False) -> Scene:
     """hands: subset of ("left", "right"). home: dict side->x of carriage origin."""
     home = home or {"right": 0.09, "left": -0.25}
     spec = mujoco.MjSpec()
@@ -135,7 +149,8 @@ def build(hands=("right",), lo: int = piano.LOWEST_MIDI,
     spec.compiler.degree = False          # all angles below are radians
     spec.option.timestep = 0.005
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.option.cone = (mujoco.mjtCone.mjCONE_PYRAMIDAL if pyramidal
+                        else mujoco.mjtCone.mjCONE_ELLIPTIC)
     spec.option.impratio = 10
     spec.visual.global_.offwidth = 1920
     spec.visual.global_.offheight = 1080
@@ -164,7 +179,7 @@ def build(hands=("right",), lo: int = piano.LOWEST_MIDI,
     layout = piano.add_piano(spec, lo, hi)
     order = [s for s in ("left", "right") if s in hands]
     for side in order:
-        _add_hand(spec, side, home[side])
+        _add_hand(spec, side, home[side], forearm_roll=forearm_roll)
 
     # cameras: over-the-shoulder, side profile, and a top-down "teaching" view
     spec.worldbody.add_camera(name="player", pos=[0.05, -0.62, 0.42],
@@ -177,3 +192,49 @@ def build(hands=("right",), lo: int = piano.LOWEST_MIDI,
     model = spec.compile()
     return Scene(model, layout, ["lh" if s == "left" else "rh" for s in order],
                  {("lh" if s == "left" else "rh"): home[s] for s in order})
+
+
+class TactileReader:
+    """Reads per-finger contact against white/black keys directly from MuJoCo contacts.
+
+    Returns a (5, 3) float32 array per hand:
+      [touching_white, touching_black, normalised_normal_force]
+    for fingers [th, ff, mf, rf, lf]. Lets the hand feel keyboard topography.
+    """
+
+    def __init__(self, scene: Scene, hand: str):
+        m = scene.model
+        self.m = m
+        self.geom_to_finger: dict[int, int] = {}
+        for g in range(m.ngeom):
+            bname = m.body(m.geom_bodyid[g]).name
+            if not bname.startswith(hand + "_"):
+                continue
+            rest = bname[len(hand) + 1:]
+            for fi, f in enumerate(FINGERS):
+                if rest.startswith(f):
+                    self.geom_to_finger[g] = fi
+                    break
+        self.key_geom_black: dict[int, bool] = {}
+        for k in scene.layout:
+            gid = m.geom(f"keyg_{k.midi}").id
+            self.key_geom_black[gid] = k.black
+        self._wrench = np.zeros(6, dtype=np.float64)
+
+    def read(self, data: mujoco.MjData) -> np.ndarray:
+        out = np.zeros((len(FINGERS), 3), dtype=np.float32)
+        for ci in range(data.ncon):
+            con = data.contact[ci]
+            g1, g2 = int(con.geom1), int(con.geom2)
+            fi = self.geom_to_finger.get(g1)
+            is_black = self.key_geom_black.get(g2)
+            if fi is None or is_black is None:
+                fi = self.geom_to_finger.get(g2)
+                is_black = self.key_geom_black.get(g1)
+            if fi is None or is_black is None:
+                continue
+            mujoco.mj_contactForce(self.m, data, ci, self._wrench)
+            fn = float(abs(self._wrench[0]))
+            out[fi, 1 if is_black else 0] = 1.0
+            out[fi, 2] = min(1.0, out[fi, 2] + fn / 15.0)
+        return out

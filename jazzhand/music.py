@@ -1,0 +1,372 @@
+"""Musical world for the embodied jazz hand: grooves, transcriptions, and discovery.
+
+No symbolic planner lives here. This module only supplies:
+  1. Backing tracks (Groove): bass + swing ride pulse + live harmonic context
+     that the hand listens to.
+  2. Transcriptions: short expressive phrases (beat, dur, midi, vel) the hand
+     can shed by repetition so those physical gestures bake into its weights.
+  3. DiscoveryScorer: the three-force reward (Physical Control + Musical
+     Gravity + Boredom/Novelty) used during free improvisation when no
+     reference transcription is active.
+"""
+from __future__ import annotations
+
+from collections import Counter, deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import audio
+
+SWING_RATIO = 0.64   # swung 8th upbeat position within a beat
+
+
+@dataclass(frozen=True)
+class ChordSpan:
+    name: str
+    beats: float
+    root_pc: int                  # 0=C .. 11=B
+    chord_pcs: tuple[int, ...]    # core chord tones + sweet extensions
+    scale_pcs: tuple[int, ...]    # parent scale pitch classes
+    bass_line: tuple[int, ...]    # 1 MIDI bass note per beat
+
+
+@dataclass
+class Groove:
+    """A looping backing track the hand plays over."""
+    name: str
+    bpm: float
+    chords: list[ChordSpan]
+
+    @property
+    def total_beats(self) -> float:
+        return sum(c.beats for c in self.chords)
+
+    def chord_at(self, beat: float) -> tuple[ChordSpan, float]:
+        b = beat % self.total_beats
+        acc = 0.0
+        for c in self.chords:
+            if b < acc + c.beats:
+                return c, b - acc
+            acc += c.beats
+        return self.chords[0], 0.0
+
+    def obs_features(self, beat: float) -> np.ndarray:
+        """Compact real-time 'ears' vector for the backing band (30 floats):
+          - 12-dim chord-tone mask (pitch classes)
+          - 12-dim scale-tone mask (pitch classes)
+          - 6-dim rhythmic phase: sin/cos of beat, 2-beat, 4-beat bar
+        """
+        c, _ = self.chord_at(beat)
+        chord_m = np.zeros(12, dtype=np.float32)
+        scale_m = np.zeros(12, dtype=np.float32)
+        for pc in c.chord_pcs:
+            chord_m[pc % 12] = 1.0
+        for pc in c.scale_pcs:
+            scale_m[pc % 12] = 1.0
+        phase = np.array([
+            np.sin(2 * np.pi * beat),
+            np.cos(2 * np.pi * beat),
+            np.sin(2 * np.pi * beat / 2.0),
+            np.cos(2 * np.pi * beat / 2.0),
+            np.sin(2 * np.pi * beat / 4.0),
+            np.cos(2 * np.pi * beat / 4.0),
+        ], dtype=np.float32)
+        return np.concatenate([chord_m, scale_m, phase])
+
+    def render_backing(self, duration: float, sr: int = audio.SR) -> np.ndarray:
+        """Synthesize a warm walking upright bass + soft swing ride cymbal."""
+        n_total = int((duration + 2.0) * sr)
+        out = np.zeros(n_total, dtype=np.float64)
+        spb = 60.0 / self.bpm
+        n_beats = int(duration / spb) + 1
+        rng = np.random.default_rng(42)
+
+        for bi in range(n_beats):
+            t_on = bi * spb
+            if t_on >= duration:
+                break
+            c, local_b = self.chord_at(float(bi))
+            bass_midi = c.bass_line[int(local_b) % len(c.bass_line)]
+            # Plucked upright bass
+            f = audio.midi_hz(bass_midi)
+            dur = spb * 0.92
+            n = int((dur + 0.12) * sr)
+            t = np.arange(n) / sr
+            tone = (np.sin(2 * np.pi * f * t)
+                    + 0.45 * np.sin(2 * np.pi * 2 * f * t) * np.exp(-5 * t)
+                    + 0.18 * np.sin(2 * np.pi * 3 * f * t) * np.exp(-10 * t))
+            env = np.exp(-2.8 * t) * np.minimum(1.0, t / 0.008)
+            env *= np.clip(1.0 - (t - dur) / 0.08, 0.0, 1.0)
+            s = int(t_on * sr)
+            out[s:s + n] += 0.22 * tone * env[:len(out) - s]
+
+            # Swing ride cymbal: ting - ting-a - ting - ting-a
+            ride_hits = [(0.0, 0.09 if bi % 2 == 0 else 0.12)]
+            if bi % 2 == 1:
+                ride_hits.append((SWING_RATIO * spb, 0.07))
+            for off, amp in ride_hits:
+                rs = int((t_on + off) * sr)
+                if rs >= n_total:
+                    continue
+                rn = min(int(0.14 * sr), n_total - rs)
+                rt = np.arange(rn) / sr
+                # Metallic shimmer = high-passed noise + inharmonic partials
+                noise = rng.standard_normal(rn)
+                noise = np.diff(noise, prepend=0.0)
+                shimmer = (0.5 * noise
+                           + 0.25 * np.sin(2 * np.pi * 3420 * rt)
+                           + 0.25 * np.sin(2 * np.pi * 5180 * rt))
+                renv = np.exp(-26.0 * rt) * np.minimum(1.0, rt / 0.002)
+                out[rs:rs + rn] += amp * shimmer * renv
+
+        return out
+
+
+# Starter grooves
+GROOVES: dict[str, Groove] = {
+    "ii_v_i_c": Groove(
+        name="ii_v_i_c",
+        bpm=96.0,
+        chords=[
+            ChordSpan("Dm9",   4.0, 2, (2, 5, 9, 0, 4),  (2, 4, 5, 7, 9, 11, 0), (38, 41, 45, 43)),
+            ChordSpan("G13",   4.0, 7, (7, 11, 2, 5, 4), (7, 9, 11, 0, 2, 4, 5), (43, 47, 50, 41)),
+            ChordSpan("Cmaj9", 4.0, 0, (0, 4, 7, 11, 2), (0, 2, 4, 5, 7, 9, 11), (36, 40, 43, 47)),
+            ChordSpan("A7b13", 4.0, 9, (9, 1, 4, 7, 5),  (9, 10, 1, 2, 4, 5, 7), (45, 43, 41, 40)),
+        ],
+    ),
+    "dorian_dm": Groove(
+        name="dorian_dm",
+        bpm=104.0,
+        chords=[
+            ChordSpan("Dm9", 8.0, 2, (2, 5, 9, 0, 4, 7), (2, 4, 5, 7, 9, 11, 0),
+                      (38, 45, 41, 43, 38, 40, 41, 45)),
+        ],
+    ),
+}
+
+
+@dataclass(frozen=True)
+class NoteEvent:
+    beat: float
+    dur: float
+    midi: int
+    vel: float = 0.7
+
+
+@dataclass
+class Transcription:
+    """A short expressive phrase the hand can shed by repetition."""
+    name: str
+    groove: str
+    length_beats: float
+    notes: list[NoteEvent]
+
+    def target_roll(self, beat: float, midis: np.ndarray,
+                    lookahead_beats: float = 1.0,
+                    onset_window: float = 0.18) -> tuple[np.ndarray, np.ndarray]:
+        """Returns two arrays of length len(midis):
+          - active_vel: target key velocity if the note should be held right now
+          - upcoming:   [0..1] urgency ramp for notes arriving within lookahead_beats
+        """
+        b = beat % self.length_beats
+        active = np.zeros(len(midis), dtype=np.float32)
+        upcoming = np.zeros(len(midis), dtype=np.float32)
+        idx_map = {int(m): i for i, m in enumerate(midis)}
+        for ev in self.notes:
+            idx = idx_map.get(ev.midi)
+            if idx is None:
+                continue
+            # Distance ahead on the loop
+            dt = (ev.beat - b) % self.length_beats
+            # Currently held?
+            since = (b - ev.beat) % self.length_beats
+            if 0.0 <= since < ev.dur:
+                active[idx] = max(active[idx], ev.vel)
+            # Arriving soon?
+            if 0.0 <= dt <= lookahead_beats:
+                upcoming[idx] = max(upcoming[idx], float(1.0 - dt / lookahead_beats))
+            elif self.length_beats - dt < onset_window:
+                upcoming[idx] = 1.0
+        return active, upcoming
+
+
+# Starter transcriptions (all fit naturally within the Shadow Hand's ~7th span!)
+TRANSCRIPTIONS: dict[str, Transcription] = {
+    "evans_comp": Transcription(
+        name="evans_comp",
+        groove="ii_v_i_c",
+        length_beats=16.0,
+        notes=[
+            # Bar 1: Dm9 rootless (F A C E) Charleston
+            NoteEvent(0.0,  1.2, 65, 0.72), NoteEvent(0.0,  1.2, 69, 0.65),
+            NoteEvent(0.0,  1.2, 72, 0.68), NoteEvent(0.0,  1.2, 76, 0.80),
+            NoteEvent(1.64, 0.6, 65, 0.55), NoteEvent(1.64, 0.6, 69, 0.52),
+            NoteEvent(1.64, 0.6, 72, 0.55), NoteEvent(1.64, 0.6, 76, 0.65),
+            # Bar 2: G13 (F A B E)
+            NoteEvent(4.0,  1.2, 65, 0.70), NoteEvent(4.0,  1.2, 69, 0.64),
+            NoteEvent(4.0,  1.2, 71, 0.68), NoteEvent(4.0,  1.2, 76, 0.82),
+            NoteEvent(5.64, 0.7, 65, 0.55), NoteEvent(5.64, 0.7, 69, 0.52),
+            NoteEvent(5.64, 0.7, 71, 0.55), NoteEvent(5.64, 0.7, 76, 0.65),
+            # Bar 3: Cmaj9 (E G B D)
+            NoteEvent(8.0,  1.5, 64, 0.70), NoteEvent(8.0,  1.5, 67, 0.65),
+            NoteEvent(8.0,  1.5, 71, 0.68), NoteEvent(8.0,  1.5, 74, 0.80),
+            NoteEvent(10.64, 0.6, 64, 0.50), NoteEvent(10.64, 0.6, 67, 0.48),
+            NoteEvent(10.64, 0.6, 71, 0.52), NoteEvent(10.64, 0.6, 74, 0.62),
+            # Bar 4: A7b13 (C# F G Bb)
+            NoteEvent(12.0, 1.2, 61, 0.68), NoteEvent(12.0, 1.2, 65, 0.64),
+            NoteEvent(12.0, 1.2, 67, 0.66), NoteEvent(12.0, 1.2, 70, 0.78),
+        ],
+    ),
+    "guide_line": Transcription(
+        name="guide_line",
+        groove="ii_v_i_c",
+        length_beats=16.0,
+        notes=[
+            # Swinging single-note ii-V-I line with chromatic enclosure
+            NoteEvent(0.0,  0.55, 69, 0.70),  # A4
+            NoteEvent(0.64, 0.35, 72, 0.62),  # C5
+            NoteEvent(1.0,  0.55, 76, 0.82),  # E5
+            NoteEvent(1.64, 0.35, 74, 0.65),  # D5
+            NoteEvent(2.0,  0.80, 72, 0.74),  # C5
+            NoteEvent(3.64, 0.35, 71, 0.68),  # B4 -> leads into G13
+            NoteEvent(4.0,  0.55, 69, 0.75),  # A4
+            NoteEvent(4.64, 0.35, 68, 0.58),  # Ab4 (chromatic)
+            NoteEvent(5.0,  0.55, 67, 0.72),  # G4
+            NoteEvent(5.64, 0.35, 65, 0.68),  # F4
+            NoteEvent(6.0,  0.90, 64, 0.78),  # E4 (anticipated)
+            NoteEvent(8.0,  1.20, 67, 0.75),  # G4
+            NoteEvent(9.64, 0.35, 71, 0.68),  # B4
+            NoteEvent(10.0, 0.90, 74, 0.80),  # D5
+            NoteEvent(12.0, 0.55, 73, 0.74),  # C#5 (on A7b13)
+            NoteEvent(12.64, 0.35, 70, 0.66), # Bb4
+            NoteEvent(13.0, 0.80, 69, 0.76),  # A4
+        ],
+    ),
+    "dorian_motif": Transcription(
+        name="dorian_motif",
+        groove="dorian_dm",
+        length_beats=8.0,
+        notes=[
+            NoteEvent(0.0,  0.55, 65, 0.72),  # F4
+            NoteEvent(0.64, 0.35, 67, 0.60),  # G4
+            NoteEvent(1.0,  0.55, 69, 0.78),  # A4
+            NoteEvent(1.64, 0.35, 72, 0.68),  # C5
+            NoteEvent(2.0,  1.10, 74, 0.82),  # D5
+            NoteEvent(4.0,  0.55, 72, 0.72),  # C5
+            NoteEvent(4.64, 0.35, 69, 0.64),  # A4
+            NoteEvent(5.0,  1.20, 65, 0.70),  # F4 + A4 dyad
+            NoteEvent(5.0,  1.20, 69, 0.74),
+        ],
+    ),
+}
+
+
+@dataclass
+class DiscoveryScorer:
+    """Three-force intrinsic reward for open-ended musical discovery:
+      1. Physical Control   (clean intentional strikes, low effort, no mashing)
+      2. Musical Gravity    (consonance + tension->resolution + swing pocket + space)
+      3. Boredom / Novelty  (diminishing returns on repeated motifs, spikes on new ones)
+    """
+    lifetime_motifs: Counter = field(default_factory=Counter)
+    w_control: float = 0.25
+    w_harmony: float = 0.55
+    w_pocket: float = 0.35
+    w_novelty: float = 0.45
+
+    def reset_episode(self) -> None:
+        self.pending_tension: list[tuple[int, float]] = []  # (midi, beat)
+        self.recent_notes: deque[tuple[int, float]] = deque(maxlen=16)
+        self.ep_motifs: Counter = Counter()
+        self.last_onset_beat: float = -10.0
+        self.onset_count: int = 0
+        self.resolutions: int = 0
+        self.novel_motifs: int = 0
+
+    def step(self, onsets: list[tuple[int, float]], n_keys_down: int,
+             effort: float, groove: Groove, beat: float, dt_beats: float) -> float:
+        r = 0.0
+        chord, _ = groove.chord_at(beat)
+        chord_set = set(chord.chord_pcs)
+        scale_set = set(chord.scale_pcs)
+
+        # 1. Physical control: light effort cost; penalise mashing >4 keys at once
+        r -= 0.04 * effort
+        if n_keys_down > 4:
+            r -= 0.15 * (n_keys_down - 4)
+
+        # Expire old unresolved tensions (>2 beats old)
+        self.pending_tension = [(m, b) for m, b in self.pending_tension
+                                if beat - b <= 2.0]
+
+        if not onsets:
+            return float(r)
+
+        # Penalise accidental simultaneous adjacent-semitone clusters (>2 in one step)
+        if len(onsets) >= 2:
+            ms = sorted(m for m, _ in onsets)
+            clashes = sum(1 for a, b in zip(ms, ms[1:]) if b - a == 1)
+            if clashes >= 2:
+                r -= 0.30 * clashes
+
+        # Rhythmic pocket: distance to nearest swing subdivision (0, 0.5, 0.64, 1.0)
+        frac = beat % 1.0
+        grid_dist = min(abs(frac - g) for g in (0.0, 0.5, SWING_RATIO, 1.0))
+        pocket = float(np.exp(-(grid_dist / 0.10) ** 2))
+
+        # Space / breath: spamming faster than 16th notes gets damped
+        gap = beat - self.last_onset_beat
+        breath_mult = 1.0 if gap >= 0.22 else 0.25
+
+        for midi, vel in onsets:
+            self.onset_count += 1
+            pc = midi % 12
+
+            # Clean intentional touch (neither ghost-brush nor max slam)
+            vel_quality = float(np.exp(-((vel - 0.58) / 0.35) ** 2))
+            r += self.w_control * vel_quality * breath_mult
+
+            # Harmonic gravity + tension->resolution
+            if pc in chord_set:
+                r += self.w_harmony * 0.70 * breath_mult
+                # Did this resolve a pending chromatic tension by step (1-2 st)?
+                resolved = [p for p in self.pending_tension
+                            if 1 <= abs(midi - p[0]) <= 2 and beat - p[1] >= 0.15]
+                if resolved:
+                    r += self.w_harmony * 0.90
+                    self.resolutions += 1
+                    self.pending_tension.clear()
+            elif pc in scale_set:
+                r += self.w_harmony * 0.30 * breath_mult
+            else:
+                # Don't ban chromaticism — store it as tension waiting to resolve
+                r -= self.w_harmony * 0.12
+                self.pending_tension.append((midi, beat))
+
+            # Swing pocket
+            r += self.w_pocket * (pocket - 0.35) * breath_mult
+
+            # Boredom / Novelty over relative (interval, quantized_gap) bigrams
+            if self.recent_notes:
+                prev_m, prev_b = self.recent_notes[-1]
+                iv = int(np.clip(midi - prev_m, -12, 12))
+                qgap = int(np.clip(round((beat - prev_b) * 3.0), 0, 8))
+                motif = (iv, qgap)
+                ep_c = self.ep_motifs[motif]
+                life_c = self.lifetime_motifs[motif]
+                self.ep_motifs[motif] += 1
+                self.lifetime_motifs[motif] += 1
+                # High novelty when new AND musically grounded (pocket + in-scale/resolved)
+                musical_ok = (pc in scale_set) or (pocket > 0.5)
+                if musical_ok:
+                    novelty = 1.0 / np.sqrt(1.0 + 2.0 * ep_c + 0.05 * life_c)
+                    r += self.w_novelty * float(novelty) * breath_mult
+                    if ep_c == 0 and life_c < 3:
+                        self.novel_motifs += 1
+                if ep_c >= 4:
+                    r -= 0.12  # boredom penalty for looping the exact same move
+
+            self.recent_notes.append((midi, beat))
+        self.last_onset_beat = beat
+        return float(r)

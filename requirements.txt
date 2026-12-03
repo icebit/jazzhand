@@ -3,5 +3,6 @@ numpy
 gymnasium
 cma
 stable-baselines3
+torch
 imageio
 imageio-ffmpeg

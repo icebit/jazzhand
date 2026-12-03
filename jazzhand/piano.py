@@ -147,21 +147,114 @@ def add_piano(spec: mujoco.MjSpec, lo: int = LOWEST_MIDI,
 
 
 class KeyReader:
-    """Reads key state (down / not down) and press depth from simulation."""
+    """Reads key state (down / not down), press depth, and strike velocity."""
 
     def __init__(self, model: mujoco.MjModel, layout: list[KeyInfo]):
         self.layout = layout
         self.midis = np.array([k.midi for k in layout])
-        self.qadr = np.array([model.jnt_qposadr[model.joint(f"keyj_{k.midi}").id]
-                              for k in layout])
+        jids = [model.joint(f"keyj_{k.midi}").id for k in layout]
+        self.qadr = np.array([model.jnt_qposadr[j] for j in jids])
+        self.vadr = np.array([model.jnt_dofadr[j] for j in jids])
+        self.is_black = np.array([k.black for k in layout], dtype=bool)
         self.threshold = PRESS_FRACTION * KEY_RANGE
+        self.release_threshold = 0.35 * KEY_RANGE
 
     def depth(self, data: mujoco.MjData) -> np.ndarray:
         """Normalised travel of every key in [0, 1]."""
         return np.clip(data.qpos[self.qadr] / KEY_RANGE, 0, 1)
+
+    def velocity(self, data: mujoco.MjData) -> np.ndarray:
+        """Normalised downward angular speed of every key in [0, 1]."""
+        # ~0.35 rad/s at the hinge corresponds to a strong forte strike
+        return np.clip(data.qvel[self.vadr] / 0.35, 0.0, 1.0)
 
     def down(self, data: mujoco.MjData) -> np.ndarray:
         return data.qpos[self.qadr] > self.threshold
 
     def notes_down(self, data: mujoco.MjData) -> set[int]:
         return set(self.midis[self.down(data)].tolist())
+
+
+class KeyTracker:
+    """Stateful piano acoustics tracker: onsets, velocities, decay, sustain pedal.
+
+    Turns raw MuJoCo key kinematics into the lossless mechanical performance
+    stream (key, t_on, velocity, t_off, pedal) plus a live decaying envelope
+    representing what the pianist currently hears from the instrument.
+    """
+
+    def __init__(self, reader: KeyReader):
+        self.reader = reader
+        self.n = len(reader.midis)
+        self.reset()
+
+    def reset(self) -> None:
+        self.is_down = np.zeros(self.n, dtype=bool)
+        self.sounding = np.zeros(self.n, dtype=np.float32)
+        self.age = np.zeros(self.n, dtype=np.float32)
+        self.active: dict[int, tuple[float, float]] = {}   # idx -> (t_on, vel)
+        self.sustained: set[int] = set()
+        self.events: list[tuple[int, float, float, float]] = []
+
+    def step(self, data: mujoco.MjData, t: float, dt: float,
+             pedal: float = 0.0) -> list[tuple[int, float]]:
+        """Advance tracker by dt. Returns list of (midi, velocity) new onsets."""
+        q = data.qpos[self.reader.qadr]
+        vel = self.reader.velocity(data)
+        pedal_down = pedal > 0.5
+        onsets: list[tuple[int, float]] = []
+
+        # Natural string decay; damped keys fade much faster
+        for i in range(self.n):
+            if self.sounding[i] > 1e-4:
+                midi = int(self.reader.midis[i])
+                held = self.is_down[i] or (i in self.sustained and pedal_down)
+                rate = (1.1 + 0.018 * max(0, midi - 40)) if held else 14.0
+                self.sounding[i] *= float(np.exp(-rate * dt))
+                self.age[i] += dt
+                if self.sounding[i] <= 1e-4:
+                    self.sounding[i] = 0.0
+                    self.age[i] = 0.0
+
+        # Release sustained notes when pedal lifts
+        if not pedal_down and self.sustained:
+            for i in list(self.sustained):
+                if not self.is_down[i] and i in self.active:
+                    t_on, v_on = self.active.pop(i)
+                    self.events.append((int(self.reader.midis[i]), t_on, t, v_on))
+                self.sustained.discard(i)
+
+        # Hysteresis onset / offset detection
+        pressed = (~self.is_down) & (q > self.reader.threshold)
+        released = self.is_down & (q < self.reader.release_threshold)
+
+        for i in np.flatnonzero(pressed):
+            i = int(i)
+            self.is_down[i] = True
+            v = float(np.clip(vel[i], 0.12, 1.0))
+            if i in self.active:
+                t_on, v_on = self.active.pop(i)
+                self.events.append((int(self.reader.midis[i]), t_on, t, v_on))
+            self.active[i] = (t, v)
+            self.sustained.discard(i)
+            self.sounding[i] = v
+            self.age[i] = 0.0
+            onsets.append((int(self.reader.midis[i]), v))
+
+        for i in np.flatnonzero(released):
+            i = int(i)
+            self.is_down[i] = False
+            if pedal_down:
+                self.sustained.add(i)
+            elif i in self.active:
+                t_on, v_on = self.active.pop(i)
+                self.events.append((int(self.reader.midis[i]), t_on, t, v_on))
+
+        return onsets
+
+    def flush(self, t: float) -> list[tuple[int, float, float, float]]:
+        """Close any still-active notes at time t and return all events."""
+        out = list(self.events)
+        for i, (t_on, v_on) in self.active.items():
+            out.append((int(self.reader.midis[i]), t_on, t, v_on))
+        return out
