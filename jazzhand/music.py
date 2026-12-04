@@ -259,6 +259,22 @@ TRANSCRIPTIONS: dict[str, Transcription] = {
             NoteEvent(5.0,  1.20, 69, 0.74),
         ],
     ),
+    "shell_stabs": Transcription(
+        name="shell_stabs",
+        groove="ii_v_i_c",
+        length_beats=16.0,
+        notes=[
+            # Crisp 2- and 3-note comping stabs across the middle register
+            NoteEvent(0.0,  0.7, 65, 0.70), NoteEvent(0.0,  0.7, 72, 0.75),  # Dm9 F-C
+            NoteEvent(2.64, 0.5, 65, 0.60), NoteEvent(2.64, 0.5, 69, 0.62),  # F-A
+            NoteEvent(4.0,  0.8, 65, 0.72), NoteEvent(4.0,  0.8, 71, 0.78),  # G13 F-B
+            NoteEvent(6.64, 0.5, 69, 0.65), NoteEvent(6.64, 0.5, 76, 0.75),  # A-E
+            NoteEvent(8.0,  1.1, 64, 0.70), NoteEvent(8.0,  1.1, 71, 0.76),  # Cmaj9 E-B
+            NoteEvent(10.64, 0.5, 67, 0.62), NoteEvent(10.64, 0.5, 74, 0.72), # G-D
+            NoteEvent(12.0, 0.8, 61, 0.70), NoteEvent(12.0, 0.8, 67, 0.74),  # A7 C#-G
+            NoteEvent(14.64, 0.5, 65, 0.62), NoteEvent(14.64, 0.5, 70, 0.70), # F-Bb
+        ],
+    ),
 }
 
 

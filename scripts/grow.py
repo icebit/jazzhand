@@ -114,11 +114,18 @@ def main():
                     help="steps per worker before each PPO update")
     ap.add_argument("--envs", type=int, default=default_envs,
                     help=f"parallel MuJoCo workers (default: {default_envs})")
-    ap.add_argument("--mode", choices=["curriculum", "transcribe", "discover"],
-                    default="curriculum")
+    ap.add_argument("--mode", choices=["mixed", "curriculum", "transcribe", "discover"],
+                    default="mixed",
+                    help="mixed runs transcription + free-play workers together (no mode-switch shock)")
     ap.add_argument("--groove", choices=list(music.GROOVES), default="ii_v_i_c")
     ap.add_argument("--transcription", choices=list(music.TRANSCRIPTIONS),
                     default="evans_comp")
+    ap.add_argument("--bc-prior", type=str, default=None,
+                    help="BC pretrained checkpoint (.pt) used to warm-start and KL-anchor RL")
+    ap.add_argument("--kl-coef", type=float, default=0.025,
+                    help="KL penalty weight toward --bc-prior (0 disables)")
+    ap.add_argument("--lr", type=float, default=1.5e-4,
+                    help="PPO learning rate")
     ap.add_argument("--resume", type=str, default=None,
                     help="checkpoint .pt to resume from")
     ap.add_argument("--device", type=str, default="cpu")
@@ -145,8 +152,17 @@ def main():
         transcription=args.transcription, mode="transcribe",
         pyramidal=True,
     ) as envs:
+        ppo_cfg = PPOConfig(
+            lr=args.lr,
+            kl_coef=args.kl_coef if args.bc_prior else 0.0,
+        )
+        ref_policy = None
+        if args.bc_prior:
+            bc_loaded = RecurrentPPO.load(args.bc_prior, device=args.device, load_opt=False)
+            ref_policy = bc_loaded.policy
+
         if args.resume:
-            trainer = RecurrentPPO.load(args.resume, device=args.device)
+            trainer = RecurrentPPO.load(args.resume, device=args.device, cfg=ppo_cfg)
             prev_meta = getattr(trainer, "meta", {}) or {}
             start_day = int(prev_meta.get("day", 0)) + 1
             run_id = (args.run_name or prev_meta.get("run")
@@ -155,14 +171,26 @@ def main():
             print(f"Resumed {args.resume} ({trainer.total_steps:,} steps) -> "
                   f"run '{run_id}' starting at Day {start_day} "
                   f"with {args.envs} parallel workers")
+        elif args.bc_prior:
+            trainer = RecurrentPPO.load(
+                args.bc_prior, device=args.device, cfg=ppo_cfg, load_opt=False)
+            trainer.total_steps = 0
+            start_day = 1
+            run_id = (args.run_name
+                      or f"{time.strftime('%Y-%m-%d_%H%M')}_bc_{git_sha}")
+            print(f"Warm-started from BC prior {args.bc_prior} (kl={ppo_cfg.kl_coef}) -> "
+                  f"run '{run_id}' with {args.envs} parallel workers")
         else:
             policy = EmbodiedPolicy(envs.obs_dim, envs.act_dim, hidden=256)
-            trainer = RecurrentPPO(policy, PPOConfig(), device=args.device)
+            trainer = RecurrentPPO(policy, ppo_cfg, device=args.device)
             start_day = 1
             run_id = (args.run_name
                       or f"{time.strftime('%Y-%m-%d_%H%M')}_{git_sha}")
             print(f"Starting run '{run_id}' with {args.envs} parallel workers "
                   f"(obs={envs.obs_dim}, act={envs.act_dim})")
+
+        if ref_policy is not None and ppo_cfg.kl_coef > 0.0:
+            trainer.set_ref_policy(ref_policy)
 
         run_out_dir = os.path.join(args.out_dir, run_id)
         run_ckpt_dir = os.path.join(args.ckpt_dir, run_id)
@@ -171,7 +199,7 @@ def main():
         _update_latest_symlink(args.out_dir, run_id)
         _update_latest_symlink(args.ckpt_dir, run_id)
 
-        # Default curriculum: shed transcriptions first, then open-ended discovery
+        # Default curriculum for --mode curriculum
         schedule = [
             ("transcribe", "ii_v_i_c", "evans_comp"),
             ("transcribe", "ii_v_i_c", "guide_line"),
@@ -180,19 +208,38 @@ def main():
             ("discover",   "dorian_dm", None),
             ("discover",   "ii_v_i_c", None),
         ]
+        trans_names = list(music.TRANSCRIPTIONS.keys())
 
         steps_per_update = args.rollout_per_env * args.envs
 
         for d_idx in range(args.days):
             day = start_day + d_idx
-            if args.mode == "curriculum":
+            if args.mode == "mixed":
+                # Mix transcription workers + free-play discovery workers in the
+                # SAME PPO batch so the critic never suffers mode-switch shock!
+                t1 = trans_names[d_idx % len(trans_names)]
+                t2 = trans_names[(d_idx + 1) % len(trans_names)]
+                g1 = music.TRANSCRIPTIONS[t1].groove
+                g2 = music.TRANSCRIPTIONS[t2].groove
+                worker_cfgs = [
+                    ("transcribe", g1, t1),
+                    ("transcribe", g2, t2),
+                    ("discover",   "ii_v_i_c", None),
+                    ("discover",   "ii_v_i_c", None),
+                    ("discover",   "dorian_dm", None),
+                    ("discover",   "ii_v_i_c", None),
+                ]
+                envs.set_worker_modes(worker_cfgs)
+                mode, groove, trans = "mixed", args.groove, f"{t1}+{t2}"
+            elif args.mode == "curriculum":
                 mode, groove, trans = schedule[d_idx % len(schedule)]
+                envs.set_mode(mode, groove=groove, transcription=trans)
             else:
                 mode = args.mode
                 groove = args.groove
                 trans = args.transcription if mode == "transcribe" else None
+                envs.set_mode(mode, groove=groove, transcription=trans)
 
-            envs.set_mode(mode, groove=groove, transcription=trans)
             obs = envs.reset(base_seed=day * 1000)
             h = trainer.policy.init_hidden(args.envs, trainer.device)
 
@@ -238,10 +285,10 @@ def main():
             mean_rew = (float(np.mean([m.total_reward for m in day_metrics]))
                         if day_metrics else 0.0)
             print(
-                f"Day {day:03d} [{mode:10s} {trans or groove:10s}]  "
+                f"Day {day:03d} [{mode:10s} {str(trans or groove)[:14]:14s}]  "
                 f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
                 f"train_rew={mean_rew:+.1f}  vf={stats.get('vf_loss', 0):.2f}  "
-                f"ent={stats.get('entropy', 0):.1f}  "
+                f"kl={stats.get('kl', 0):.2f}  ent={stats.get('entropy', 0):.1f}  "
                 f"aud: onsets={aud.n_onsets} pitches={aud.unique_pitches} "
                 f"vel={aud.mean_velocity:.2f} res={aud.resolutions} "
                 f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}"

@@ -69,6 +69,14 @@ class VecEmbodiedEnv:
         for p in self._parents:
             p.recv()
 
+    def set_worker_modes(self, configs: list[tuple[str, str | None, str | None]]) -> None:
+        """Assign each parallel worker its own (mode, groove, transcription)."""
+        for i, p in enumerate(self._parents):
+            mode, groove, trans = configs[i % len(configs)]
+            p.send(("set_mode", (mode, groove, trans)))
+        for p in self._parents:
+            p.recv()
+
     def reset(self, base_seed: int | None = None) -> np.ndarray:
         for i, p in enumerate(self._parents):
             seed = None if base_seed is None else base_seed + i * 101

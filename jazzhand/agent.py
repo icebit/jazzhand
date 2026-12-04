@@ -11,11 +11,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions import Normal
+from torch.distributions import Normal, kl_divergence
 
 
 class EmbodiedPolicy(nn.Module):
@@ -121,12 +122,13 @@ class EmbodiedPolicy(nn.Module):
 
 @dataclass
 class PPOConfig:
-    lr: float = 3e-4
+    lr: float = 1.5e-4
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     ent_coef: float = 0.002
     vf_coef: float = 0.5
+    kl_coef: float = 0.0
     max_grad_norm: float = 0.5
     epochs: int = 4
     seq_len: int = 64
@@ -134,15 +136,27 @@ class PPOConfig:
 
 
 class RecurrentPPO:
-    """Minimal, transparent GRU-PPO trainer supporting 1 or N parallel envs."""
+    """Minimal, transparent GRU-PPO trainer supporting 1 or N parallel envs,
+    plus optional KL-anchoring to a frozen BC motor prior."""
 
     def __init__(self, policy: EmbodiedPolicy, cfg: PPOConfig | None = None,
-                 device: str = "cpu"):
+                 device: str = "cpu", ref_policy: EmbodiedPolicy | None = None):
         self.device = torch.device(device)
         self.policy = policy.to(self.device)
         self.cfg = cfg or PPOConfig()
         self.opt = torch.optim.Adam(self.policy.parameters(), lr=self.cfg.lr)
         self.total_steps = 0
+        self.meta: dict = {}
+        self.ref_policy: EmbodiedPolicy | None = None
+        if ref_policy is not None:
+            self.set_ref_policy(ref_policy)
+
+    def set_ref_policy(self, ref_policy: EmbodiedPolicy) -> None:
+        ref = copy.deepcopy(ref_policy).to(self.device)
+        ref.eval()
+        for p in ref.parameters():
+            p.requires_grad_(False)
+        self.ref_policy = ref
 
     def update(self, obs: np.ndarray, acts: np.ndarray, logps: np.ndarray,
                rews: np.ndarray, dones: np.ndarray, vals: np.ndarray,
@@ -193,7 +207,7 @@ class RecurrentPPO:
         adv_c = to_chunks(adv)
         ret_c = to_chunks(ret)
 
-        losses, vf_losses, ents = [], [], []
+        losses, vf_losses, ents, kls = [], [], [], []
         for _ in range(self.cfg.epochs):
             perm = torch.randperm(total_chunks, device=self.device)
             for start in range(0, total_chunks, self.cfg.batch_seqs):
@@ -213,6 +227,14 @@ class RecurrentPPO:
                 vf_loss = F.smooth_l1_loss(v_pred, ret_c[idx], beta=5.0)
                 loss = pg_loss + self.cfg.vf_coef * vf_loss - self.cfg.ent_coef * ent
 
+                kl_val = 0.0
+                if self.ref_policy is not None and self.cfg.kl_coef > 0.0:
+                    with torch.no_grad():
+                        r_mean, r_std, _, _ = self.ref_policy.forward_seq(obs_c[idx], h0)
+                    kl = kl_divergence(dist, Normal(r_mean, r_std)).sum(dim=-1).mean()
+                    loss = loss + self.cfg.kl_coef * kl
+                    kl_val = float(kl.item())
+
                 self.opt.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(),
@@ -221,12 +243,14 @@ class RecurrentPPO:
                 losses.append(float(loss.item()))
                 vf_losses.append(float(vf_loss.item()))
                 ents.append(float(ent.item()))
+                kls.append(kl_val)
 
         self.total_steps += T * N_envs
         return {
             "loss": round(float(np.mean(losses)), 4),
             "vf_loss": round(float(np.mean(vf_losses)), 4),
             "entropy": round(float(np.mean(ents)), 3),
+            "kl": round(float(np.mean(kls)), 3),
         }
 
     def save(self, path: str, meta: dict | None = None) -> None:
@@ -242,12 +266,18 @@ class RecurrentPPO:
         }, path)
 
     @classmethod
-    def load(cls, path: str, device: str = "cpu") -> "RecurrentPPO":
+    def load(cls, path: str, device: str = "cpu",
+             cfg: PPOConfig | None = None,
+             load_opt: bool = True) -> "RecurrentPPO":
         ckpt = torch.load(path, map_location=device, weights_only=False)
         pol = EmbodiedPolicy(ckpt["obs_dim"], ckpt["act_dim"], ckpt["hidden"])
         pol.load_state_dict(ckpt["policy"])
-        trainer = cls(pol, device=device)
-        trainer.opt.load_state_dict(ckpt["opt"])
+        trainer = cls(pol, cfg=cfg, device=device)
+        if load_opt and "opt" in ckpt:
+            trainer.opt.load_state_dict(ckpt["opt"])
+            if cfg is not None:
+                for pg in trainer.opt.param_groups:
+                    pg["lr"] = cfg.lr
         trainer.total_steps = ckpt.get("total_steps", 0)
         trainer.meta = ckpt.get("meta", {})
         return trainer
