@@ -246,13 +246,18 @@ class EmbodiedJazzEnv:
         r = -0.05 * effort
 
         # Dense key-depth tracking: push target keys down, keep non-targets up
-        if np.any(target_mask):
-            r += 0.65 * float(np.mean(depths[target_mask]))
         wrong_depth = depths[~target_mask]
+        if np.any(target_mask):
+            r += 0.70 * float(np.mean(depths[target_mask]))
+            # Clean-voicing bonus: all target keys down AND zero wrong keys sounding
+            all_targets_down = bool(np.all(depths[target_mask] > piano.PRESS_FRACTION))
+            no_wrong_down = not bool(np.any(wrong_depth > piano.PRESS_FRACTION))
+            if all_targets_down and no_wrong_down:
+                r += 0.35
         if len(wrong_depth):
-            r -= 0.08 * float(np.sum(np.clip(wrong_depth - 0.15, 0.0, 1.0)))
+            r -= 0.20 * float(np.sum(np.clip(wrong_depth - 0.10, 0.0, 1.0)))
 
-        # Onset match + velocity closeness
+        # Onset match + velocity closeness (sharper penalty for clams/brushed neighbors)
         idx_map = {int(m): i for i, m in enumerate(self.reader.midis)}
         for midi, vel in onsets:
             idx = idx_map.get(midi)
@@ -263,7 +268,7 @@ class EmbodiedJazzEnv:
                 v_bonus = 1.0 - abs(vel - target_v)
                 r += 1.5 + 0.5 * float(v_bonus)
             else:
-                r -= 0.25
+                r -= 0.60
 
         # Gentle proximity shaping toward active/imminent keys so transcription
         # learns without any IK teacher or fingering labels

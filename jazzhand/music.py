@@ -368,19 +368,22 @@ class DiscoveryScorer:
             # Harmonic gravity + tension->resolution
             if pc in chord_set:
                 r += self.w_harmony * 0.70 * breath_mult
-                # Did this resolve a pending chromatic tension by step (1-2 st)?
+                # Did this resolve a cleanly articulated chromatic tension by step (1-2 st)?
                 resolved = [p for p in self.pending_tension
-                            if 1 <= abs(midi - p[0]) <= 2 and beat - p[1] >= 0.15]
+                            if 1 <= abs(midi - p[0]) <= 2 and beat - p[1] >= 0.25]
                 if resolved:
-                    r += self.w_harmony * 0.90
+                    r += self.w_harmony * 0.75
                     self.resolutions += 1
                     self.pending_tension.clear()
             elif pc in scale_set:
                 r += self.w_harmony * 0.30 * breath_mult
             else:
-                # Don't ban chromaticism — store it as tension waiting to resolve
-                r -= self.w_harmony * 0.12
-                self.pending_tension.append((midi, beat))
+                # Don't ban chromaticism, but don't reward accidental brushes as resolutions:
+                # only a deliberate, isolated chromatic strike (vel >= 0.28, single onset)
+                # counts as intentional tension that can earn a resolution bonus.
+                r -= self.w_harmony * 0.28
+                if len(onsets) == 1 and vel >= 0.28:
+                    self.pending_tension.append((midi, beat))
 
             # Swing pocket
             r += self.w_pocket * (pocket - 0.35) * breath_mult
