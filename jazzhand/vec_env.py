@@ -34,6 +34,8 @@ def _worker(conn, kwargs: dict):
                 obs, rew, term, trunc, info = env.step(payload)
                 done = term or trunc
                 if done:
+                    info["final_obs"] = obs
+                    info["truncated"] = bool(trunc and not term)
                     obs, _ = env.reset()
                 conn.send((obs, rew, done, info))
             elif cmd == "set_mode":

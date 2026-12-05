@@ -48,6 +48,8 @@ class EpisodeMetrics:
     chords_played: int
     resolutions: int
     novel_motifs: int
+    out_of_scale_frac: float
+    clipped_action_frac: float
     mean_effort: float
 
 
@@ -126,10 +128,13 @@ class EmbodiedJazzEnv:
         self.tip_sites = [self.scene.tip_site(self.hand, f) for f in scene.FINGERS]
         self.key_pos = np.array([k.press_point for k in self.scene.layout], dtype=np.float64)
 
-        # EMA-smoothed target control (alpha=0.20 at 50 Hz -> ~100 ms time constant):
-        # avoids integrator windup/drift while keeping arm & finger motion smooth.
+        # EMA-smoothed target control (alpha=0.20 at 50 Hz -> ~100 ms time constant)
+        # with piecewise asymmetric mapping around u_neutral so every actuator
+        # reaches 100% of [lo_ctrl, hi_ctrl] with zero dead zones.
         self.ctrl_alpha = 0.20
         self.u_neutral = self._neutral_pose()
+        self.span_pos = np.maximum(1e-4, self.hi_ctrl - self.u_neutral)
+        self.span_neg = np.maximum(1e-4, self.u_neutral - self.lo_ctrl)
         self.ctrl_mid = 0.5 * (self.lo_ctrl + self.hi_ctrl)
         self.ctrl_half = 0.5 * (self.hi_ctrl - self.lo_ctrl)
         self.u_cur = self.u_neutral.copy()
@@ -137,10 +142,13 @@ class EmbodiedJazzEnv:
         self.pedal = 0.0
         self.t = 0.0
         self.beat = 0.0
-        self.prev_action[:] = 0.0
         self._efforts: list[float] = []
         self._velocities: list[float] = []
         self._pitches: set[int] = set()
+        self._clipped_fracs: list[float] = []
+        self._consumed_notes: set[tuple[int, int]] = set()
+        self._ep_onsets_beats: list[tuple[float, float, int, float]] = []
+        self._last_amp_n: int = 0
         self._ep_reward = 0.0
 
         # Compute observation & action dimensions
@@ -167,7 +175,10 @@ class EmbodiedJazzEnv:
                 u[i] = 0.60
             elif n.endswith("THJ5"):
                 u[i] = 0.30 if self.hand == "rh" else -0.30
-        return np.clip(u, self.lo_ctrl, self.hi_ctrl)
+        # Keep neutral pose at least 5% inside [lo, hi] so every actuator has
+        # both positive and negative headroom (zero dead zones on THJ3/LFJ5).
+        margin = 0.05 * (self.hi_ctrl - self.lo_ctrl)
+        return np.clip(u, self.lo_ctrl + margin, self.hi_ctrl - margin)
 
     def set_mode(self, mode: str, groove: str | None = None,
                  transcription: str | None = None) -> None:
@@ -177,6 +188,22 @@ class EmbodiedJazzEnv:
             self.groove = music.GROOVES[groove]
         if transcription is not None:
             self.transcription = music.TRANSCRIPTIONS[transcription]
+
+    def action_to_target(self, a_hand: np.ndarray) -> np.ndarray:
+        """Piecewise map a_hand in [-1, 1] around u_neutral -> [lo_ctrl, hi_ctrl]."""
+        a_h = np.clip(a_hand, -1.0, 1.0)
+        return np.clip(
+            self.u_neutral + np.where(a_h >= 0.0, a_h * self.span_pos, a_h * self.span_neg),
+            self.lo_ctrl, self.hi_ctrl,
+        )
+
+    def target_to_action(self, u_target: np.ndarray) -> np.ndarray:
+        """Exact inverse of action_to_target for BC demonstration collection."""
+        du = np.clip(u_target, self.lo_ctrl, self.hi_ctrl) - self.u_neutral
+        return np.clip(
+            np.where(du >= 0.0, du / self.span_pos, du / self.span_neg),
+            -1.0, 1.0,
+        )
 
     def reset(self, *, seed: int | None = None, options=None):
         if seed is not None:
@@ -206,6 +233,10 @@ class EmbodiedJazzEnv:
         self._efforts.clear()
         self._velocities.clear()
         self._pitches.clear()
+        self._clipped_fracs.clear()
+        self._consumed_notes.clear()
+        self._ep_onsets_beats.clear()
+        self._last_amp_n = 0
         self._ep_reward = 0.0
         return self._obs(), {}
 
@@ -258,14 +289,27 @@ class EmbodiedJazzEnv:
         if len(wrong_depth):
             r -= 0.20 * float(np.sum(np.clip(wrong_depth - 0.10, 0.0, 1.0)))
 
-        # Onset match + velocity closeness (sharper penalty for clams/brushed neighbors)
-        idx_map = {int(m): i for i, m in enumerate(self.reader.midis)}
+        # Once-per-note onset matching (no double-dipping on early/re-struck notes)
+        tr = self.transcription
+        L = tr.length_beats
+        cur_loop = int(self.beat // L)
         for midi, vel in onsets:
-            idx = idx_map.get(midi)
-            if idx is None:
-                continue
-            if active[idx] > 0.01 or upcoming[idx] > 0.55:
-                target_v = active[idx] if active[idx] > 0.01 else 0.7
+            matched = None
+            best_dt = 999.0
+            for loop_i in (cur_loop - 1, cur_loop, cur_loop + 1):
+                if loop_i < 0:
+                    continue
+                for ni, ev in enumerate(tr.notes):
+                    if ev.midi != midi or (loop_i, ni) in self._consumed_notes:
+                        continue
+                    sched_b = loop_i * L + ev.beat
+                    dt_b = self.beat - sched_b
+                    if -0.18 <= dt_b <= 0.28 and abs(dt_b) < best_dt:
+                        best_dt = abs(dt_b)
+                        matched = (loop_i, ni, ev.vel)
+            if matched is not None:
+                loop_i, ni, target_v = matched
+                self._consumed_notes.add((loop_i, ni))
                 v_bonus = 1.0 - abs(vel - target_v)
                 r += 1.5 + 0.5 * float(v_bonus)
             else:
@@ -284,11 +328,10 @@ class EmbodiedJazzEnv:
         return float(r)
 
     def step(self, action: np.ndarray):
-        a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        u_target = np.clip(
-            self.u_neutral + a[:self.n_act] * self.ctrl_half,
-            self.lo_ctrl, self.hi_ctrl,
-        )
+        raw_a = np.asarray(action, dtype=np.float64)
+        self._clipped_fracs.append(float(np.mean(np.abs(raw_a) > 1.0)))
+        a = np.clip(raw_a, -1.0, 1.0)
+        u_target = self.action_to_target(a[:self.n_act])
         self.u_cur = self.u_cur + self.ctrl_alpha * (u_target - self.u_cur)
         self.pedal = float(0.5 * (a[-1] + 1.0))
         self.d.ctrl[self.acts] = self.u_cur
@@ -309,6 +352,7 @@ class EmbodiedJazzEnv:
         for m, v in onsets:
             self._pitches.add(m)
             self._velocities.append(v)
+            self._ep_onsets_beats.append((self.beat, 0.35, m, v))
 
         if self.mode == "transcribe" and self.transcription is not None:
             reward = self._transcribe_reward(onsets, effort)
@@ -327,10 +371,16 @@ class EmbodiedJazzEnv:
         self._ep_reward += reward
         truncated = self.beat >= self.episode_beats
         terminated = False
-        info = {}
+        info: dict = {}
+        # Dense sliding-window AMP export every 4 new onsets (once >= 8 notes)
+        if (self.mode == "discover"
+                and len(self._ep_onsets_beats) >= 8
+                and len(self._ep_onsets_beats) - self._last_amp_n >= 4):
+            self._last_amp_n = len(self._ep_onsets_beats)
+            info["amp_window"] = list(self._ep_onsets_beats[-16:])
+
         if truncated:
             info["metrics"] = self.metrics()
-            # Export physical events in beats for AMP jazz phrase scoring
             raw_ev = self.tracker.flush(self.t)
             info["events"] = [
                 (t0 / spb, max(0.05, (t1 - t0) / spb), m, v)
@@ -339,6 +389,8 @@ class EmbodiedJazzEnv:
         return self._obs(), float(reward), terminated, truncated, info
 
     def metrics(self) -> EpisodeMetrics:
+        oos_frac = (self.scorer.out_of_scale_count / self.scorer.onset_count
+                    if self.scorer.onset_count > 0 else 0.0)
         return EpisodeMetrics(
             mode=self.mode,
             groove=self.groove.name,
@@ -353,6 +405,9 @@ class EmbodiedJazzEnv:
             chords_played=self.scorer.chords_played,
             resolutions=self.scorer.resolutions,
             novel_motifs=self.scorer.novel_motifs,
+            out_of_scale_frac=round(float(oos_frac), 3),
+            clipped_action_frac=round(float(np.mean(self._clipped_fracs))
+                                      if self._clipped_fracs else 0.0, 3),
             mean_effort=round(float(np.mean(self._efforts))
                               if self._efforts else 0.0, 3),
         )

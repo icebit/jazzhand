@@ -141,12 +141,10 @@ def collect_demos(env: EmbodiedJazzEnv, rollouts_per_phrase: int = 5,
             while not done:
                 u_des = desired_pose(env.t, hits, plans, spb, env.u_neutral, iz)
                 u_des = np.clip(u_des, env.lo_ctrl, env.hi_ctrl)
-                # Invert EMA filter so a_expert drives env.u_cur smoothly to u_des
+                # Invert EMA filter + piecewise action mapping so a_expert drives
+                # env.u_cur smoothly to u_des with zero dead-zone bias
                 u_target = env.u_cur + (u_des - env.u_cur) / env.ctrl_alpha
-                a_hand = np.clip(
-                    (u_target - env.u_neutral) / np.maximum(1e-4, env.ctrl_half),
-                    -1.0, 1.0,
-                )
+                a_hand = env.target_to_action(u_target)
                 a_expert = np.concatenate([a_hand, [-0.8]]).astype(np.float32)
 
                 o_store = obs.copy()
@@ -230,12 +228,12 @@ def main():
     ap.add_argument("--epochs", type=int, default=35)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--device", type=str, default="cpu")
-    ap.add_argument("--out", type=str, default="checkpoints/bc_prior.pt")
+    ap.add_argument("--out", type=str, default="checkpoints/bc_prior_v2.pt")
     ap.add_argument("--no-render", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
-    env = EmbodiedJazzEnv(hand="right", pyramidal=False)
+    env = EmbodiedJazzEnv(hand="right", pyramidal=True)
     print("Collecting physical IK demonstrations...")
     obs_seqs, act_seqs = collect_demos(
         env, rollouts_per_phrase=args.rollouts_per_phrase)

@@ -64,16 +64,23 @@ def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
                         steps_per_env: int, obs: np.ndarray, h,
                         amp: JazzAMP | None = None, amp_weight: float = 0.0):
     N = envs.n_envs
+    L = trainer.cfg.seq_len
+    n_chunks = max(1, steps_per_env // L)
     obs_buf = np.zeros((steps_per_env, N, envs.obs_dim), dtype=np.float32)
     act_buf = np.zeros((steps_per_env, N, envs.act_dim), dtype=np.float32)
     logp_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     rew_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     done_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    trunc_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    boot_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     val_buf = np.zeros((steps_per_env, N), dtype=np.float32)
+    h_inits = np.zeros((n_chunks, N, trainer.policy.hidden), dtype=np.float32)
     ep_metrics = []
     amp_scores = []
 
     for t in range(steps_per_env):
+        if t % L == 0 and (t // L) < n_chunks:
+            h_inits[t // L] = h.squeeze(0).detach().cpu().numpy()
         acts, logps, vals, h = trainer.policy.act_batch(obs, h, deterministic=False)
         nxt_obs, rews, dones, infos = envs.step(acts)
         obs_buf[t] = obs
@@ -83,22 +90,30 @@ def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
         done_buf[t] = dones
         val_buf[t] = vals
         obs = nxt_obs
-        for i, d in enumerate(dones):
-            if d > 0.5:
+        for i in range(N):
+            info = infos[i]
+            # Dense sliding-window AMP reward (every ~4 new onsets during discover)
+            if (amp is not None and amp.enabled and amp_weight > 0.0
+                    and "amp_window" in info):
+                s = amp.score_window(info["amp_window"])
+                # Center around 0.5 -> [-0.5, +0.5] * per-window scale so good
+                # jazz phrasing beats mediocre phrasing densely across all 16 beats
+                rew_buf[t, i] += (amp_weight * 0.12) * (s - 0.5)
+                amp_scores.append(s)
+                amp.add_fake_window(info["amp_window"])
+
+            if dones[i] > 0.5:
+                if info.get("truncated") and "final_obs" in info:
+                    trunc_buf[t, i] = 1.0
+                    boot_buf[t, i] = trainer.policy.value_one(
+                        info["final_obs"], h[:, i:i + 1, :])
                 h[:, i, :] = 0.0
-                if "metrics" in infos[i]:
-                    m = infos[i]["metrics"]
-                    ep_metrics.append(m)
-                    if (amp is not None and amp.enabled and amp_weight > 0.0
-                            and m.mode == "discover" and "events" in infos[i]):
-                        s = amp.score(infos[i]["events"])
-                        rew_buf[t, i] += amp_weight * s
-                        amp_scores.append(s)
-                        amp.add_fake(infos[i]["events"])
+                if "metrics" in info:
+                    ep_metrics.append(info["metrics"])
 
     _, _, last_val, _ = trainer.policy.act_batch(obs, h, deterministic=True)
     return (obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf,
-            last_val, ep_metrics, obs, h, amp_scores)
+            last_val, boot_buf, trunc_buf, h_inits, ep_metrics, obs, h, amp_scores)
 
 
 def make_policy_fn(trainer: RecurrentPPO, deterministic: bool = False):
@@ -163,7 +178,7 @@ def main():
     audition_env = EmbodiedJazzEnv(
         hand="right", groove=args.groove,
         transcription=None, mode="discover",
-        pyramidal=False, scorer=music.DiscoveryScorer(),
+        pyramidal=True, scorer=music.DiscoveryScorer(),
     )
 
     with VecEmbodiedEnv(
@@ -236,30 +251,35 @@ def main():
         for d_idx in range(args.days):
             day = start_day + d_idx
             if args.mode == "mixed":
-                # Mix transcription workers + free-play discovery workers in the
-                # SAME PPO batch so the critic never suffers mode-switch shock!
-                t1 = trans_names[d_idx % len(trans_names)]
-                t2 = trans_names[(d_idx + 1) % len(trans_names)]
-                g1 = music.TRANSCRIPTIONS[t1].groove
-                g2 = music.TRANSCRIPTIONS[t2].groove
-                worker_cfgs = [
-                    ("transcribe", g1, t1),
-                    ("transcribe", g2, t2),
-                    ("discover",   "ii_v_i_c", None),
-                    ("discover",   "ii_v_i_c", None),
-                    ("discover",   "dorian_dm", None),
-                    ("discover",   "ii_v_i_c", None),
-                ]
+                # Keep balanced transcribe/discover ratio for ANY --envs count
+                n_trans = max(1, args.envs // 3) if args.envs >= 2 else 0
+                worker_cfgs = []
+                used_t = []
+                for wi in range(args.envs):
+                    if wi < n_trans:
+                        tn = trans_names[(d_idx + wi) % len(trans_names)]
+                        gr = music.TRANSCRIPTIONS[tn].groove
+                        worker_cfgs.append(("transcribe", gr, tn))
+                        used_t.append(tn)
+                    else:
+                        gr = "dorian_dm" if (wi % 3 == 2) else "ii_v_i_c"
+                        worker_cfgs.append(("discover", gr, None))
                 envs.set_worker_modes(worker_cfgs)
-                mode, groove, trans = "mixed", args.groove, f"{t1}+{t2}"
+                mode_ids = np.array(
+                    [1 if c[0] == "transcribe" else 0 for c in worker_cfgs],
+                    dtype=np.int64,
+                )
+                mode, groove, trans = "mixed", args.groove, "+".join(used_t[:2]) or None
             elif args.mode == "curriculum":
                 mode, groove, trans = schedule[d_idx % len(schedule)]
                 envs.set_mode(mode, groove=groove, transcription=trans)
+                mode_ids = np.full(args.envs, 1 if mode == "transcribe" else 0, dtype=np.int64)
             else:
                 mode = args.mode
                 groove = args.groove
                 trans = args.transcription if mode == "transcribe" else None
                 envs.set_mode(mode, groove=groove, transcription=trans)
+                mode_ids = np.full(args.envs, 1 if mode == "transcribe" else 0, dtype=np.int64)
 
             obs = envs.reset(base_seed=day * 1000)
             h = trainer.policy.init_hidden(args.envs, trainer.device)
@@ -274,10 +294,14 @@ def main():
                 out = collect_rollout_vec(
                     envs, trainer, args.rollout_per_env, obs, h,
                     amp=amp, amp_weight=args.amp_weight)
-                stats = trainer.update(*out[:7])
-                day_metrics.extend(out[7])
-                obs, h = out[8], out[9]
-                day_amp_scores.extend(out[10])
+                stats = trainer.update(
+                    *out[:7],
+                    boot_vals=out[7], truncs=out[8], h_inits=out[9],
+                    mode_ids=mode_ids,
+                )
+                day_metrics.extend(out[10])
+                obs, h = out[11], out[12]
+                day_amp_scores.extend(out[13])
                 if amp is not None and amp.enabled:
                     amp_stats = amp.update(steps=1)
 
@@ -290,7 +314,8 @@ def main():
                 "mode": mode, "groove": groove, "transcription": trans,
             })
 
-            # Always audition in FREE-PLAY discover mode over the standard groove
+            # Always audition in FREE-PLAY discover mode (both deterministic + stochastic
+            # tripwire so any train-vs-eval noise gap shows up immediately!)
             audition_env.set_mode("discover", groove=args.groove, transcription=None)
             det_aud = not args.stochastic_audition
             if args.no_render:
@@ -309,6 +334,15 @@ def main():
                     mp4, seed=100,
                 )
 
+            # Fast stochastic audition tripwire (physics only, ~0.2s)
+            a_obs, _ = audition_env.reset(seed=101)
+            s_pfn = make_policy_fn(trainer, deterministic=False)
+            done = False
+            while not done:
+                a_obs, _, term, trunc, _ = audition_env.step(s_pfn(a_obs))
+                done = term or trunc
+            aud_sto = audition_env.metrics()
+
             mean_rew = (float(np.mean([m.total_reward for m in day_metrics]))
                         if day_metrics else 0.0)
             mean_amp = (float(np.mean(day_amp_scores))
@@ -316,12 +350,11 @@ def main():
             print(
                 f"Day {day:03d} [{mode:6s} {str(trans or groove)[:14]:14s}]  "
                 f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
-                f"train={mean_rew:+.1f}  kl={stats.get('kl', 0):.2f}  "
-                f"amp={mean_amp:.2f}  "
-                f"aud: onsets={aud.n_onsets} chords={aud.chords_played} "
-                f"pitches={aud.unique_pitches} vel={aud.mean_velocity:.2f} "
-                f"res={aud.resolutions} novel={aud.novel_motifs} "
-                f"rew={aud.total_reward:+.1f}"
+                f"kl={stats.get('kl', 0):.2f}  lstd={stats.get('mean_logstd', 0):.2f}  "
+                f"clip={stats.get('clip_frac', 0):.2f}  amp={mean_amp:.2f}  "
+                f"aud: det={aud.total_reward:+.1f} sto={aud_sto.total_reward:+.1f} "
+                f"on={aud.n_onsets} ch={aud.chords_played} "
+                f"oos={aud.out_of_scale_frac:.0%} vel={aud.mean_velocity:.2f}"
             )
             practice.journal(args.journal, {
                 "run": run_id,
@@ -336,6 +369,7 @@ def main():
                 "ppo": stats,
                 "amp": {"mean_score": round(mean_amp, 3), **amp_stats},
                 "audition": dataclasses.asdict(aud),
+                "audition_stochastic": dataclasses.asdict(aud_sto),
                 "checkpoint": ckpt_path,
                 "video": mp4,
             })

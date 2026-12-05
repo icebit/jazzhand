@@ -1,10 +1,14 @@
 """Adversarial Jazz Phrase Discriminator (AMP in expressive event space).
 
-Trains a compact GRU discriminator on real 4-bar jazz piano phrases from
-`data/midis/` vs. the physical Shadow Hand's free-play episodes. Uses the
-LSGAN + R1 gradient-penalty objective from Adversarial Motion Priors (Peng et
-al.), giving a smooth, bounded style reward in [0, 1] that captures swing
-timing, melodic contour, chord/line mixing, dynamics, and space.
+Fixes from docs/stuck_modes_audit.md (#2):
+  - Non-saturating reward: sigmoid(logit) instead of clipped parabola (always
+    retains a live gradient even when the discriminator is ahead).
+  - Dense sliding-window scoring: scores 8-12 event windows as they occur
+    during an episode so credit assignment reaches beat 0 instead of being
+    discounted by 0.99^500 at episode end.
+  - Real-corpus augmentation (timing/velocity jitter + sub-window slicing) +
+    adaptive discriminator throttling + dropout + R1 gradient penalty so the
+    discriminator cannot memorise the MIDI files and saturate to +1/-1.
 """
 from __future__ import annotations
 
@@ -15,25 +19,21 @@ import torch
 import torch.nn as nn
 
 FEAT_DIM = 8
-MAX_EVENTS = 64
+WINDOW_EVENTS = 16
 
 
 def encode_phrase(events: list[tuple[float, float, int, float]],
-                  max_len: int = MAX_EVENTS) -> tuple[np.ndarray, int]:
+                  max_len: int = WINDOW_EVENTS) -> tuple[np.ndarray, int]:
     """Encode (beat, dur_beats, midi, vel) into a key-invariant (max_len, 8) array."""
     arr = np.zeros((max_len, FEAT_DIM), dtype=np.float32)
     if not events:
         return arr, 0
-    evs = sorted(events, key=lambda x: (x[0], x[2]))[:max_len]
+    evs = sorted(events, key=lambda x: (x[0], x[2]))[-max_len:]
     midis = np.array([e[2] for e in evs], dtype=np.float32)
     mean_m = float(np.mean(midis))
 
-    # Count simultaneous notes (within 0.08 beats) to capture chord vs. line texture
     beats = [e[0] for e in evs]
-    chord_sizes = []
-    for i, b in enumerate(beats):
-        c = sum(1 for bj in beats if abs(bj - b) <= 0.08)
-        chord_sizes.append(min(c, 4))
+    chord_sizes = [min(sum(1 for bj in beats if abs(bj - b) <= 0.08), 4) for b in beats]
 
     prev_b = evs[0][0]
     prev_m = evs[0][2]
@@ -54,11 +54,7 @@ def encode_phrase(events: list[tuple[float, float, int, float]],
 
 
 class JazzDiscriminator(nn.Module):
-    """Compact temporal Conv1D discriminator scoring 4-bar expressive event streams.
-
-    Uses Conv1D + masked mean/max pooling (instead of cuDNN RNN) so R1 gradient
-    penalties (double backward) work cleanly on CPU, MPS, and CUDA.
-    """
+    """Compact temporal Conv1D discriminator scoring sliding expressive event windows."""
 
     def __init__(self, feat_dim: int = FEAT_DIM, hidden: int = 64):
         super().__init__()
@@ -80,8 +76,8 @@ class JazzDiscriminator(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        """x: (B, T, F), lengths: (B,) -> logits (B,) in R (real ~ +1, fake ~ -1)."""
-        h = self.conv(x.transpose(1, 2)).transpose(1, 2)   # (B, T, hidden)
+        """x: (B, T, F), lengths: (B,) -> logits (B,) in R (real > 0, fake < 0)."""
+        h = self.conv(x.transpose(1, 2)).transpose(1, 2)
         T = x.shape[1]
         mask = (torch.arange(T, device=x.device)[None, :] < lengths[:, None])
         m_f = mask.float().unsqueeze(-1)
@@ -94,70 +90,80 @@ class JazzDiscriminator(nn.Module):
 
 
 class JazzAMP:
-    """Manages real jazz MIDI corpus, discriminator updates, and AMP style scoring."""
+    """Dense sliding-window AMP discriminator with non-saturating sigmoid rewards."""
 
     def __init__(self, real_phrases: list[list[tuple[float, float, int, float]]],
-                 device: str = "cpu", lr: float = 3e-4, gp_weight: float = 5.0):
+                 device: str = "cpu", lr: float = 2e-4, gp_weight: float = 5.0):
         self.device = torch.device(device)
         self.gp_weight = gp_weight
         self.net = JazzDiscriminator().to(self.device)
         self.opt = torch.optim.Adam(self.net.parameters(), lr=lr)
         self.rng = np.random.default_rng(0)
 
-        # Pre-encode all real jazz phrases once
-        enc = [encode_phrase(p) for p in real_phrases if len(p) >= 6]
-        if enc:
-            self.real_x = np.stack([e[0] for e in enc], axis=0)
-            self.real_len = np.array([e[1] for e in enc], dtype=np.int64)
+        # Slice real phrases into overlapping 8-16 event sliding windows so real
+        # and fake windows match in length and can't be trivially separated by count.
+        windows = []
+        for p in real_phrases:
+            if len(p) < 8:
+                continue
+            for start in range(0, max(1, len(p) - WINDOW_EVENTS + 1), 4):
+                w = p[start:start + WINDOW_EVENTS]
+                if len(w) >= 8:
+                    windows.append(encode_phrase(w, WINDOW_EVENTS))
+        if windows:
+            self.real_x = np.stack([e[0] for e in windows], axis=0)
+            self.real_len = np.array([e[1] for e in windows], dtype=np.int64)
         else:
-            self.real_x = np.zeros((0, MAX_EVENTS, FEAT_DIM), dtype=np.float32)
+            self.real_x = np.zeros((0, WINDOW_EVENTS, FEAT_DIM), dtype=np.float32)
             self.real_len = np.zeros((0,), dtype=np.int64)
 
-        # Replay buffer of recent fake (policy) episodes for stable discriminator training
-        self.fake_buf: deque[tuple[np.ndarray, int]] = deque(maxlen=256)
+        self.fake_buf: deque[tuple[np.ndarray, int]] = deque(maxlen=512)
 
     @property
     def enabled(self) -> bool:
-        return len(self.real_x) >= 4
+        return len(self.real_x) >= 8
 
     @torch.no_grad()
-    def score(self, events: list[tuple[float, float, int, float]]) -> float:
-        """Returns AMP style reward in [0, 1] for one completed episode."""
-        if not self.enabled or len(events) < 4:
+    def score_window(self, events: list[tuple[float, float, int, float]]) -> float:
+        """Non-saturating AMP reward in (0, 1) via sigmoid(logit) — always has gradient."""
+        if not self.enabled or len(events) < 6:
             return 0.0
         self.net.eval()
-        arr, ln = encode_phrase(events)
+        arr, ln = encode_phrase(events, WINDOW_EVENTS)
         x = torch.as_tensor(arr[None], dtype=torch.float32, device=self.device)
         l = torch.as_tensor([ln], dtype=torch.long, device=self.device)
         logit = float(self.net(x, l).item())
-        return float(max(0.0, 1.0 - 0.25 * (logit - 1.0) ** 2))
+        return float(1.0 / (1.0 + np.exp(-np.clip(logit, -6.0, 6.0))))
 
-    def add_fake(self, events: list[tuple[float, float, int, float]]) -> None:
-        if len(events) >= 2:
-            self.fake_buf.append(encode_phrase(events))
+    def add_fake_window(self, events: list[tuple[float, float, int, float]]) -> None:
+        if len(events) >= 6:
+            self.fake_buf.append(encode_phrase(events, WINDOW_EVENTS))
+
+    def _augment(self, x: np.ndarray, noise_std: float) -> np.ndarray:
+        """Apply slight timing/velocity/duration jitter to prevent memorisation."""
+        out = x + self.rng.normal(0.0, noise_std, size=x.shape).astype(np.float32)
+        # Mild global velocity scale jitter on feature 6 so velocity distribution
+        # alone cannot trivially separate MIDI files from physics
+        scale = self.rng.uniform(0.85, 1.15, size=(x.shape[0], 1)).astype(np.float32)
+        out[:, :, 6] = np.clip(out[:, :, 6] * scale, 0.0, 1.0)
+        return out
 
     def update(self, steps: int = 1, batch_size: int = 32,
-               max_gap: float = 1.0, noise_std: float = 0.06) -> dict:
-        """Update discriminator with adaptive throttling + instance noise + label smoothing.
-
-        Pauses gradient steps whenever (d_real - d_fake) >= max_gap so the
-        discriminator cannot saturate to +1/-1 and starve the policy of gradients.
-        """
-        if not self.enabled or len(self.fake_buf) < 8:
+               max_gap: float = 1.2, noise_std: float = 0.08) -> dict:
+        """Update discriminator with adaptive throttling + augmentation + BCE/R1."""
+        if not self.enabled or len(self.fake_buf) < 16:
             return {"amp_loss": 0.0, "d_real": 0.0, "d_fake": 0.0}
         self.net.train()
         losses, drs, dfs = [], [], []
         fake_list = list(self.fake_buf)
+        bce = nn.BCEWithLogitsLoss()
         for _ in range(steps):
             bs = min(batch_size, len(self.real_x), len(fake_list))
             ri = self.rng.integers(0, len(self.real_x), size=bs)
             fi = self.rng.integers(0, len(fake_list), size=bs)
 
-            r_np = self.real_x[ri] + self.rng.normal(
-                0.0, noise_std, size=self.real_x[ri].shape).astype(np.float32)
-            f_raw = np.stack([fake_list[i][0] for i in fi])
-            f_np = f_raw + self.rng.normal(
-                0.0, noise_std, size=f_raw.shape).astype(np.float32)
+            r_np = self._augment(self.real_x[ri], noise_std)
+            f_np = self._augment(np.stack([fake_list[i][0] for i in fi]), noise_std)
 
             rx = torch.tensor(r_np, dtype=torch.float32,
                               device=self.device, requires_grad=True)
@@ -173,18 +179,17 @@ class JazzAMP:
             drs.append(dr_m)
             dfs.append(df_m)
 
-            # Adaptive throttling: if discriminator is already easily winning, skip step
             if dr_m - df_m >= max_gap:
                 losses.append(0.0)
                 continue
 
-            # Label smoothing (+0.9 / -0.9) + R1 gradient penalty
-            loss_real = ((d_real - 0.9) ** 2).mean()
-            loss_fake = ((d_fake + 0.9) ** 2).mean()
+            # Label-smoothed BCE (0.9 / 0.1) + R1 gradient penalty
+            loss_r = bce(d_real, torch.full_like(d_real, 0.9))
+            loss_f = bce(d_fake, torch.full_like(d_fake, 0.1))
             grads = torch.autograd.grad(
                 outputs=d_real.sum(), inputs=rx, create_graph=True)[0]
             gp = grads.pow(2).reshape(bs, -1).sum(dim=1).mean()
-            loss = 0.5 * (loss_real + loss_fake) + self.gp_weight * gp
+            loss = 0.5 * (loss_r + loss_f) + self.gp_weight * gp
 
             self.opt.zero_grad()
             loss.backward()

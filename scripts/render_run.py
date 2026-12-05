@@ -71,7 +71,7 @@ def main():
         groove=args.groove,
         transcription=args.transcription if args.mode == "transcribe" else None,
         mode=args.mode,
-        pyramidal=False,
+        pyramidal=True,
         scorer=music.DiscoveryScorer(),
     )
 

@@ -123,23 +123,23 @@ class Groove:
         return out
 
 
-# Starter grooves
+# Starter grooves (chord_pcs = strict 1/3/5/7 chord tones; extensions live in scale_pcs)
 GROOVES: dict[str, Groove] = {
     "ii_v_i_c": Groove(
         name="ii_v_i_c",
         bpm=96.0,
         chords=[
-            ChordSpan("Dm9",   4.0, 2, (2, 5, 9, 0, 4),  (2, 4, 5, 7, 9, 11, 0), (38, 41, 45, 43)),
-            ChordSpan("G13",   4.0, 7, (7, 11, 2, 5, 4), (7, 9, 11, 0, 2, 4, 5), (43, 47, 50, 41)),
-            ChordSpan("Cmaj9", 4.0, 0, (0, 4, 7, 11, 2), (0, 2, 4, 5, 7, 9, 11), (36, 40, 43, 47)),
-            ChordSpan("A7b13", 4.0, 9, (9, 1, 4, 7, 5),  (9, 10, 1, 2, 4, 5, 7), (45, 43, 41, 40)),
+            ChordSpan("Dm9",   4.0, 2, (2, 5, 9, 0),  (2, 4, 5, 7, 9, 11, 0), (38, 41, 45, 43)),
+            ChordSpan("G13",   4.0, 7, (7, 11, 2, 5), (7, 9, 11, 0, 2, 4, 5), (43, 47, 50, 41)),
+            ChordSpan("Cmaj9", 4.0, 0, (0, 4, 7, 11), (0, 2, 4, 5, 7, 9, 11), (36, 40, 43, 47)),
+            ChordSpan("A7b13", 4.0, 9, (9, 1, 4, 7),  (9, 10, 1, 2, 4, 5, 7), (45, 43, 41, 40)),
         ],
     ),
     "dorian_dm": Groove(
         name="dorian_dm",
         bpm=104.0,
         chords=[
-            ChordSpan("Dm9", 8.0, 2, (2, 5, 9, 0, 4, 7), (2, 4, 5, 7, 9, 11, 0),
+            ChordSpan("Dm9", 8.0, 2, (2, 5, 9, 0), (2, 4, 5, 7, 9, 11, 0),
                       (38, 45, 41, 43, 38, 40, 41, 45)),
         ],
     ),
@@ -282,30 +282,34 @@ TRANSCRIPTIONS: dict[str, Transcription] = {
 class DiscoveryScorer:
     """Three-force intrinsic reward for open-ended musical discovery:
       1. Physical Control   (clean intentional strikes, low effort, no mashing)
-      2. Musical Gravity    (consonance + multi-finger voicings + tension->resolution
-                             + swing pocket + space)
-      3. Rolling Novelty    (curiosity over a rolling 25-episode memory so it
-                             never decays to zero over hundreds of days)
+      2. Musical Gravity    (strict 1/3/5/7 chord tones + melodic contour +
+                             multi-finger voicings + tension->resolution + pocket)
+      3. Rolling Novelty    (gated on positive musical base score, keyed on
+                             scale-degree + contour over a 25-episode window)
     """
     recent_ep_motifs: deque = field(default_factory=lambda: deque(maxlen=25))
-    w_control: float = 0.25
-    w_harmony: float = 0.55
+    w_control: float = 0.18
+    w_harmony: float = 0.65
+    w_contour: float = 0.28
     w_voicing: float = 0.30
-    w_pocket: float = 0.35
-    w_novelty: float = 0.45
+    w_pocket: float = 0.25
+    w_novelty: float = 0.35
 
     def reset_episode(self) -> None:
         if hasattr(self, "ep_motifs") and self.ep_motifs:
             self.recent_ep_motifs.append(self.ep_motifs)
         self.pending_tension: list[tuple[int, float]] = []  # (midi, beat)
         self.recent_notes: deque[tuple[int, float]] = deque(maxlen=16)
-        self.event_beats: deque[float] = deque()            # 1 entry per rhythmic event (chord or note)
+        self.recent_sets: deque[frozenset[int]] = deque(maxlen=2)
+        self.event_beats: deque[float] = deque()            # 1 entry per rhythmic event
         self.last_key_beat: dict[int, float] = {}
         self.last_pitch_set: frozenset[int] = frozenset()
         self.same_set_streak: int = 0
+        self.pending_leap_dir: int = 0                      # +1 up / -1 down after >7st leap
         self.ep_motifs: Counter = Counter()
         self.last_onset_beat: float = -10.0
         self.onset_count: int = 0
+        self.out_of_scale_count: int = 0
         self.chords_played: int = 0
         self.resolutions: int = 0
         self.novel_motifs: int = 0
@@ -327,13 +331,13 @@ class DiscoveryScorer:
             r -= 0.15 * (n_keys_down - 4)
         # Anti-air-piano: tiny tactile grounding bonus + silence tax after 2 beats
         if has_contact:
-            r += 0.008
+            r += 0.006
         if beat - self.last_onset_beat > 2.0:
-            r -= 0.015
+            r -= 0.018
 
-        # Expire old unresolved tensions (>2 beats old)
+        # Expire old unresolved tensions (>1.0 beat old)
         self.pending_tension = [(m, b) for m, b in self.pending_tension
-                                if beat - b <= 2.0]
+                                if beat - b <= 1.0]
 
         if not onsets:
             return float(r)
@@ -350,7 +354,7 @@ class DiscoveryScorer:
         grid_dist = min(abs(frac - g) for g in (0.0, 0.5, SWING_RATIO, 1.0))
         pocket = float(np.exp(-(grid_dist / 0.10) ** 2))
 
-        # Rolling 2-beat density cap counts RHYTHMIC EVENTS (a 4-note chord = 1 event!)
+        # Rolling 2-beat density cap counts RHYTHMIC EVENTS (a 4-note chord = 1 event)
         while self.event_beats and beat - self.event_beats[0] > 2.0:
             self.event_beats.popleft()
 
@@ -358,10 +362,12 @@ class DiscoveryScorer:
         gap = beat - self.last_onset_beat
         breath_mult = 1.0 if gap >= 0.25 else 0.15
 
-        # Filter out rapid same-key chatter first
+        # Filter out rapid same-key chatter first; track out-of-scale fraction
         clean_onsets: list[tuple[int, float]] = []
         for midi, vel in onsets:
             self.onset_count += 1
+            if (midi % 12) not in scale_set:
+                self.out_of_scale_count += 1
             prev_kb = self.last_key_beat.get(midi, -10.0)
             self.last_key_beat[midi] = beat
             if beat - prev_kb < 0.28:
@@ -369,24 +375,33 @@ class DiscoveryScorer:
             else:
                 clean_onsets.append((midi, vel))
 
+        self.last_onset_beat = beat
         if not clean_onsets:
             return float(r)
+
+        # Even past the density cap, wrong notes are NOT free
         if len(self.event_beats) >= 4:
-            # Cap at 4 rhythmic events per rolling 2 beats (~2/beat) for real space
+            n_bad = sum(1 for m, _ in clean_onsets if (m % 12) not in scale_set)
+            if n_bad:
+                r -= 0.30 * (n_bad / len(clean_onsets))
             return float(r)
         self.event_beats.append(beat)
 
-        # Anti-hammering: decay reward on back-to-back identical (or >=75% overlapping)
-        # pitch sets so pounding one voicing 12x per bar is unprofitable, while a
-        # 2-hit Charleston comping stab still pays cleanly.
+        # Anti-hammering & anti-ping-pong: decay back-to-back >=75%-overlapping sets,
+        # and lightly damp A->B->A->B two-voicing alternation.
         cur_set = frozenset(m for m, _ in clean_onsets)
         overlap = (len(cur_set & self.last_pitch_set) /
                    max(1, len(cur_set), len(self.last_pitch_set)))
+        ping_pong = (len(self.recent_sets) == 2 and cur_set == self.recent_sets[0]
+                     and cur_set != self.recent_sets[1])
         if overlap >= 0.75:
             self.same_set_streak += 1
+        elif ping_pong:
+            self.same_set_streak = min(self.same_set_streak + 1, 3)
         else:
             self.same_set_streak = 0
             self.last_pitch_set = cur_set
+        self.recent_sets.append(cur_set)
 
         if self.same_set_streak == 0:
             repeat_mult = 1.0
@@ -398,9 +413,7 @@ class DiscoveryScorer:
             repeat_mult = 0.0
             r -= 0.35
 
-        # Score PER RHYTHMIC EVENT (averaged across simultaneous notes so a 4-note
-        # chord doesn't get 4x base reward over a melody note), plus a modest
-        # voicing richness bonus so chords and lines compete fairly.
+        # Score PER RHYTHMIC EVENT (averaged across simultaneous notes)
         n_ev = len(clean_onsets)
         ev_r = 0.0
         if 2 <= n_ev <= 4:
@@ -412,55 +425,81 @@ class DiscoveryScorer:
                 ev_r += rich * breath_mult * repeat_mult
                 self.chords_played += 1
 
-        note_sum = 0.0
+        harm_sum = 0.0
+        ctrl_sum = 0.0
+        res_bonus = 0.0
         for midi, vel in clean_onsets:
             pc = midi % 12
             vel_quality = float(np.exp(-((vel - 0.58) / 0.35) ** 2))
-            note_sum += self.w_control * vel_quality
-
+            # Only reward touch/pocket fully on in-scale notes so wrong notes stay < 0
             if pc in chord_set:
-                note_sum += self.w_harmony * 0.70
+                harm_sum += self.w_harmony * 0.80
+                ctrl_sum += self.w_control * vel_quality
                 resolved = [p for p in self.pending_tension
-                            if 1 <= abs(midi - p[0]) <= 2 and beat - p[1] >= 0.25]
+                            if 1 <= abs(midi - p[0]) <= 2 and 0.25 <= beat - p[1] <= 1.0]
                 if resolved:
-                    ev_r += self.w_harmony * 0.75
+                    res_bonus = max(res_bonus, self.w_harmony * 0.70)
                     self.resolutions += 1
                     self.pending_tension.clear()
             elif pc in scale_set:
-                note_sum += self.w_harmony * 0.30
+                harm_sum += self.w_harmony * 0.35
+                ctrl_sum += self.w_control * vel_quality
             else:
-                note_sum -= self.w_harmony * 0.35
+                # Strong penalty so random chromatic noodling stays strictly below scale/arpeggio
+                # and pure wrong notes stay strictly negative.
+                harm_sum -= self.w_harmony * 0.85
                 if n_ev == 1 and vel >= 0.28:
                     self.pending_tension.append((midi, beat))
 
-            note_sum += self.w_pocket * (pocket - 0.35)
-
-        # Average base score across simultaneous notes in this event
-        ev_r += (note_sum / n_ev) * breath_mult * repeat_mult
-
-        # Rolling novelty + boredom over top-voice (melody) motion & texture
+        # Melodic contour term on top voice: reward stepwise/arpeggio motion,
+        # penalise random wide leaps (>7 st) unless followed by a step back.
         top_m = max(m for m, _ in clean_onsets)
         top_pc = top_m % 12
+        contour_r = 0.0
         if self.recent_notes:
             prev_m, prev_b = self.recent_notes[-1]
-            iv = int(np.clip(top_m - prev_m, -12, 12))
-            qgap = int(np.clip(round((beat - prev_b) * 3.0), 0, 8))
-            motif = (iv, qgap, min(n_ev, 4))
+            iv = top_m - prev_m
+            aiv = abs(iv)
+            if 1 <= aiv <= 4:
+                contour_r += self.w_contour * 0.90
+                if self.pending_leap_dir != 0 and np.sign(iv) == -self.pending_leap_dir:
+                    contour_r += self.w_contour * 0.60  # leap-then-step-back recovery
+                self.pending_leap_dir = 0
+            elif 5 <= aiv <= 7:
+                contour_r += self.w_contour * 0.25
+                self.pending_leap_dir = 0
+            elif aiv > 7:
+                contour_r -= self.w_contour * 0.90
+                self.pending_leap_dir = int(np.sign(iv))
+
+        # Pocket only pays when the harmony isn't completely out-of-key
+        mean_harm = harm_sum / n_ev
+        pocket_r = (self.w_pocket * (pocket - 0.35)) if mean_harm >= 0.0 else 0.0
+        base_score = mean_harm + (ctrl_sum / n_ev) + pocket_r + contour_r
+        ev_r += (base_score + res_bonus) * breath_mult * repeat_mult
+
+        # Gate novelty strictly on positive base_score AND in-scale top pitch;
+        # key motif on (scale_degree_rel_root, contour_dir, qgap, chord_size).
+        if self.recent_notes:
+            prev_m, prev_b = self.recent_notes[-1]
+            iv = top_m - prev_m
+            c_dir = 0 if iv == 0 else (1 if 1 <= iv <= 4 else (2 if iv > 4 else (-1 if -4 <= iv <= -1 else -2)))
+            deg = (top_pc - chord.root_pc) % 12
+            qgap = int(np.clip(round((beat - prev_b) * 2.0), 0, 6))
+            motif = (deg, c_dir, qgap, min(n_ev, 4))
             ep_c = self.ep_motifs[motif]
             roll_c = self._rolling_motif_count(motif)
             self.ep_motifs[motif] += 1
-            musical_ok = (top_pc in scale_set) or (pocket > 0.5)
-            if musical_ok:
+            if base_score > 0.0 and (top_pc in scale_set):
                 novelty = 1.0 / np.sqrt(1.0 + 2.0 * ep_c + 0.15 * roll_c)
                 ev_r += self.w_novelty * float(novelty) * breath_mult * repeat_mult
                 if ep_c == 0 and roll_c < 3:
                     self.novel_motifs += 1
             if ep_c >= 3:
-                ev_r -= 0.25  # real bite against A->B->A->B looping
+                ev_r -= 0.25
 
         self.recent_notes.append((top_m, beat))
         r += ev_r
-        self.last_onset_beat = beat
         return float(r)
 
 
