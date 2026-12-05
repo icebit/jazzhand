@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 
 FEAT_DIM = 8
-MAX_EVENTS = 48
+MAX_EVENTS = 64
 
 
 def encode_phrase(events: list[tuple[float, float, int, float]],
@@ -65,14 +65,17 @@ class JazzDiscriminator(nn.Module):
         self.conv = nn.Sequential(
             nn.Conv1d(feat_dim, hidden, kernel_size=3, padding=1),
             nn.SiLU(),
+            nn.Dropout(0.20),
             nn.Conv1d(hidden, hidden, kernel_size=3, padding=1),
             nn.SiLU(),
+            nn.Dropout(0.20),
             nn.Conv1d(hidden, hidden, kernel_size=5, padding=2),
             nn.SiLU(),
         )
         self.head = nn.Sequential(
             nn.Linear(hidden * 2, hidden),
             nn.SiLU(),
+            nn.Dropout(0.20),
             nn.Linear(hidden, 1),
         )
 
@@ -122,6 +125,7 @@ class JazzAMP:
         """Returns AMP style reward in [0, 1] for one completed episode."""
         if not self.enabled or len(events) < 4:
             return 0.0
+        self.net.eval()
         arr, ln = encode_phrase(events)
         x = torch.as_tensor(arr[None], dtype=torch.float32, device=self.device)
         l = torch.as_tensor([ln], dtype=torch.long, device=self.device)
@@ -132,9 +136,16 @@ class JazzAMP:
         if len(events) >= 2:
             self.fake_buf.append(encode_phrase(events))
 
-    def update(self, steps: int = 2, batch_size: int = 32) -> dict:
+    def update(self, steps: int = 1, batch_size: int = 32,
+               max_gap: float = 1.0, noise_std: float = 0.06) -> dict:
+        """Update discriminator with adaptive throttling + instance noise + label smoothing.
+
+        Pauses gradient steps whenever (d_real - d_fake) >= max_gap so the
+        discriminator cannot saturate to +1/-1 and starve the policy of gradients.
+        """
         if not self.enabled or len(self.fake_buf) < 8:
             return {"amp_loss": 0.0, "d_real": 0.0, "d_fake": 0.0}
+        self.net.train()
         losses, drs, dfs = [], [], []
         fake_list = list(self.fake_buf)
         for _ in range(steps):
@@ -142,20 +153,34 @@ class JazzAMP:
             ri = self.rng.integers(0, len(self.real_x), size=bs)
             fi = self.rng.integers(0, len(fake_list), size=bs)
 
-            rx = torch.tensor(self.real_x[ri], dtype=torch.float32,
+            r_np = self.real_x[ri] + self.rng.normal(
+                0.0, noise_std, size=self.real_x[ri].shape).astype(np.float32)
+            f_raw = np.stack([fake_list[i][0] for i in fi])
+            f_np = f_raw + self.rng.normal(
+                0.0, noise_std, size=f_raw.shape).astype(np.float32)
+
+            rx = torch.tensor(r_np, dtype=torch.float32,
                               device=self.device, requires_grad=True)
             rl = torch.as_tensor(self.real_len[ri], dtype=torch.long, device=self.device)
-            fx = torch.as_tensor(np.stack([fake_list[i][0] for i in fi]),
-                                 dtype=torch.float32, device=self.device)
+            fx = torch.as_tensor(f_np, dtype=torch.float32, device=self.device)
             fl = torch.as_tensor([fake_list[i][1] for i in fi],
                                  dtype=torch.long, device=self.device)
 
             d_real = self.net(rx, rl)
             d_fake = self.net(fx, fl)
-            loss_real = ((d_real - 1.0) ** 2).mean()
-            loss_fake = ((d_fake + 1.0) ** 2).mean()
+            dr_m = float(d_real.mean().item())
+            df_m = float(d_fake.mean().item())
+            drs.append(dr_m)
+            dfs.append(df_m)
 
-            # R1 gradient penalty on real inputs for smooth AMP rewards
+            # Adaptive throttling: if discriminator is already easily winning, skip step
+            if dr_m - df_m >= max_gap:
+                losses.append(0.0)
+                continue
+
+            # Label smoothing (+0.9 / -0.9) + R1 gradient penalty
+            loss_real = ((d_real - 0.9) ** 2).mean()
+            loss_fake = ((d_fake + 0.9) ** 2).mean()
             grads = torch.autograd.grad(
                 outputs=d_real.sum(), inputs=rx, create_graph=True)[0]
             gp = grads.pow(2).reshape(bs, -1).sum(dim=1).mean()
@@ -165,10 +190,7 @@ class JazzAMP:
             loss.backward()
             nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
             self.opt.step()
-
             losses.append(float(loss.item()))
-            drs.append(float(d_real.mean().item()))
-            dfs.append(float(d_fake.mean().item()))
 
         return {
             "amp_loss": round(float(np.mean(losses)), 4),

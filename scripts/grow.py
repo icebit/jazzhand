@@ -135,7 +135,7 @@ def main():
                     help="KL penalty weight toward --bc-prior (0 disables)")
     ap.add_argument("--midi-dir", type=str, default="data/midis",
                     help="folder of real jazz .mid files for transcriptions + AMP discriminator")
-    ap.add_argument("--amp-weight", type=float, default=10.0,
+    ap.add_argument("--amp-weight", type=float, default=20.0,
                     help="AMP jazz-style episode reward weight (0 disables)")
     ap.add_argument("--lr", type=float, default=1.5e-4,
                     help="PPO learning rate")
@@ -279,7 +279,7 @@ def main():
                 obs, h = out[8], out[9]
                 day_amp_scores.extend(out[10])
                 if amp is not None and amp.enabled:
-                    amp_stats = amp.update(steps=2)
+                    amp_stats = amp.update(steps=1)
 
             elapsed = time.time() - t0
             sps = (n_updates * steps_per_update) / max(1e-3, elapsed)
