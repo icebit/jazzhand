@@ -282,25 +282,34 @@ TRANSCRIPTIONS: dict[str, Transcription] = {
 class DiscoveryScorer:
     """Three-force intrinsic reward for open-ended musical discovery:
       1. Physical Control   (clean intentional strikes, low effort, no mashing)
-      2. Musical Gravity    (consonance + tension->resolution + swing pocket + space)
-      3. Boredom / Novelty  (diminishing returns on repeated motifs, spikes on new ones)
+      2. Musical Gravity    (consonance + multi-finger voicings + tension->resolution
+                             + swing pocket + space)
+      3. Rolling Novelty    (curiosity over a rolling 25-episode memory so it
+                             never decays to zero over hundreds of days)
     """
-    lifetime_motifs: Counter = field(default_factory=Counter)
+    recent_ep_motifs: deque = field(default_factory=lambda: deque(maxlen=25))
     w_control: float = 0.25
     w_harmony: float = 0.55
+    w_voicing: float = 0.45
     w_pocket: float = 0.35
     w_novelty: float = 0.45
 
     def reset_episode(self) -> None:
+        if hasattr(self, "ep_motifs") and self.ep_motifs:
+            self.recent_ep_motifs.append(self.ep_motifs)
         self.pending_tension: list[tuple[int, float]] = []  # (midi, beat)
         self.recent_notes: deque[tuple[int, float]] = deque(maxlen=16)
-        self.onset_beats: deque[float] = deque()
+        self.event_beats: deque[float] = deque()            # 1 entry per rhythmic event (chord or note)
         self.last_key_beat: dict[int, float] = {}
         self.ep_motifs: Counter = Counter()
         self.last_onset_beat: float = -10.0
         self.onset_count: int = 0
+        self.chords_played: int = 0
         self.resolutions: int = 0
         self.novel_motifs: int = 0
+
+    def _rolling_motif_count(self, motif) -> int:
+        return sum(c[motif] for c in self.recent_ep_motifs)
 
     def step(self, onsets: list[tuple[int, float]], n_keys_down: int,
              effort: float, groove: Groove, beat: float, dt_beats: float,
@@ -339,26 +348,42 @@ class DiscoveryScorer:
         grid_dist = min(abs(frac - g) for g in (0.0, 0.5, SWING_RATIO, 1.0))
         pocket = float(np.exp(-(grid_dist / 0.10) ** 2))
 
-        # Rolling 2-beat density cap: >6 onsets in 2 beats earns no extra reward
-        while self.onset_beats and beat - self.onset_beats[0] > 2.0:
-            self.onset_beats.popleft()
+        # Rolling 2-beat density cap counts RHYTHMIC EVENTS (a 4-note chord = 1 event!)
+        while self.event_beats and beat - self.event_beats[0] > 2.0:
+            self.event_beats.popleft()
 
         # Space / breath: spamming faster than 16th notes gets damped
         gap = beat - self.last_onset_beat
         breath_mult = 1.0 if gap >= 0.25 else 0.15
 
+        # Filter out rapid same-key chatter first
+        clean_onsets: list[tuple[int, float]] = []
         for midi, vel in onsets:
             self.onset_count += 1
-            # Kill same-key rapid finger-vibration chatter (<0.28 beats)
             prev_kb = self.last_key_beat.get(midi, -10.0)
             self.last_key_beat[midi] = beat
             if beat - prev_kb < 0.28:
                 r -= 0.10
-                continue
-            if len(self.onset_beats) >= 6:
-                # Too dense — take a breath before earning more onset reward
-                continue
-            self.onset_beats.append(beat)
+            else:
+                clean_onsets.append((midi, vel))
+
+        if not clean_onsets:
+            return float(r)
+        if len(self.event_beats) >= 6:
+            return float(r)
+        self.event_beats.append(beat)
+
+        # Multi-finger voicing richness bonus: reward 2-4 distinct chord/extension tones
+        # struck together cleanly within the hand's ~7th span (wakes up all 5 fingers!)
+        if 2 <= len(clean_onsets) <= 4:
+            ms = [m for m, _ in clean_onsets]
+            distinct_chord_pcs = {m % 12 for m in ms if (m % 12) in chord_set}
+            n_out = sum(1 for m in ms if (m % 12) not in scale_set)
+            if len(distinct_chord_pcs) >= 2 and n_out == 0 and (max(ms) - min(ms)) <= 11:
+                r += self.w_voicing * (len(distinct_chord_pcs) - 1) * breath_mult
+                self.chords_played += 1
+
+        for midi, vel in clean_onsets:
             pc = midi % 12
 
             # Clean intentional touch (neither ghost-brush nor max slam)
@@ -378,36 +403,53 @@ class DiscoveryScorer:
             elif pc in scale_set:
                 r += self.w_harmony * 0.30 * breath_mult
             else:
-                # Don't ban chromaticism, but don't reward accidental brushes as resolutions:
-                # only a deliberate, isolated chromatic strike (vel >= 0.28, single onset)
-                # counts as intentional tension that can earn a resolution bonus.
                 r -= self.w_harmony * 0.28
-                if len(onsets) == 1 and vel >= 0.28:
+                if len(clean_onsets) == 1 and vel >= 0.28:
                     self.pending_tension.append((midi, beat))
 
             # Swing pocket
             r += self.w_pocket * (pocket - 0.35) * breath_mult
 
-            # Boredom / Novelty over relative (interval, quantized_gap) bigrams
+            # Rolling novelty over (interval, quantized_gap, chord_size) motifs
             if self.recent_notes:
                 prev_m, prev_b = self.recent_notes[-1]
                 iv = int(np.clip(midi - prev_m, -12, 12))
                 qgap = int(np.clip(round((beat - prev_b) * 3.0), 0, 8))
-                motif = (iv, qgap)
+                motif = (iv, qgap, min(len(clean_onsets), 4))
                 ep_c = self.ep_motifs[motif]
-                life_c = self.lifetime_motifs[motif]
+                roll_c = self._rolling_motif_count(motif)
                 self.ep_motifs[motif] += 1
-                self.lifetime_motifs[motif] += 1
-                # High novelty when new AND musically grounded (pocket + in-scale/resolved)
                 musical_ok = (pc in scale_set) or (pocket > 0.5)
                 if musical_ok:
-                    novelty = 1.0 / np.sqrt(1.0 + 2.0 * ep_c + 0.05 * life_c)
+                    novelty = 1.0 / np.sqrt(1.0 + 2.0 * ep_c + 0.15 * roll_c)
                     r += self.w_novelty * float(novelty) * breath_mult
-                    if ep_c == 0 and life_c < 3:
+                    if ep_c == 0 and roll_c < 3:
                         self.novel_motifs += 1
                 if ep_c >= 4:
-                    r -= 0.12  # boredom penalty for looping the exact same move
+                    r -= 0.12
 
             self.recent_notes.append((midi, beat))
         self.last_onset_beat = beat
         return float(r)
+
+
+def register_midi_transcriptions(midi_dir: str = "data/midis",
+                                 max_phrases: int = 12) -> list[str]:
+    """Load real jazz `.mid` phrases from `midi_dir` into TRANSCRIPTIONS."""
+    from . import midi_io
+    corpus = midi_io.load_midi_corpus(midi_dir)
+    if not corpus:
+        return []
+    # Pick evenly spaced phrases across all downloaded files for diversity
+    step = max(1, len(corpus) // max_phrases)
+    chosen = corpus[::step][:max_phrases]
+    added = []
+    for name, notes in chosen:
+        TRANSCRIPTIONS[name] = Transcription(
+            name=name,
+            groove="ii_v_i_c",
+            length_beats=16.0,
+            notes=[NoteEvent(b, d, m, v) for b, d, m, v in notes],
+        )
+        added.append(name)
+    return added

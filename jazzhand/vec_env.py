@@ -11,6 +11,7 @@ import os
 
 import numpy as np
 
+from . import music
 from .embodied_env import EmbodiedJazzEnv
 
 
@@ -18,6 +19,9 @@ def _worker(conn, kwargs: dict):
     # Prevent BLAS/OpenMP threads inside each worker from oversubscribing cores
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
+    midi_dir = kwargs.pop("midi_dir", None)
+    if midi_dir:
+        music.register_midi_transcriptions(midi_dir)
     env = EmbodiedJazzEnv(**kwargs)
     conn.send((env.obs_dim, env.act_dim))
     try:

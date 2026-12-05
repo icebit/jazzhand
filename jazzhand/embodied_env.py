@@ -45,6 +45,7 @@ class EpisodeMetrics:
     n_onsets: int
     unique_pitches: int
     mean_velocity: float
+    chords_played: int
     resolutions: int
     novel_motifs: int
     mean_effort: float
@@ -329,6 +330,12 @@ class EmbodiedJazzEnv:
         info = {}
         if truncated:
             info["metrics"] = self.metrics()
+            # Export physical events in beats for AMP jazz phrase scoring
+            raw_ev = self.tracker.flush(self.t)
+            info["events"] = [
+                (t0 / spb, max(0.05, (t1 - t0) / spb), m, v)
+                for m, t0, t1, v in raw_ev
+            ]
         return self._obs(), float(reward), terminated, truncated, info
 
     def metrics(self) -> EpisodeMetrics:
@@ -343,6 +350,7 @@ class EmbodiedJazzEnv:
             unique_pitches=len(self._pitches),
             mean_velocity=round(float(np.mean(self._velocities))
                                 if self._velocities else 0.0, 3),
+            chords_played=self.scorer.chords_played,
             resolutions=self.scorer.resolutions,
             novel_motifs=self.scorer.novel_motifs,
             mean_effort=round(float(np.mean(self._efforts))

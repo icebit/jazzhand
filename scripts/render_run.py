@@ -90,9 +90,10 @@ def main():
             seed=args.seed,
         )
         print(f"Rendered {mp4}  "
-              f"onsets={aud.n_onsets} pitches={aud.unique_pitches} "
-              f"vel={aud.mean_velocity:.2f} res={aud.resolutions} "
-              f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}")
+              f"onsets={aud.n_onsets} chords={aud.chords_played} "
+              f"pitches={aud.unique_pitches} vel={aud.mean_velocity:.2f} "
+              f"res={aud.resolutions} novel={aud.novel_motifs} "
+              f"rew={aud.total_reward:+.1f}")
 
 
 if __name__ == "__main__":

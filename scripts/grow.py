@@ -31,8 +31,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from jazzhand import music, practice
+from jazzhand import midi_io, music, practice
 from jazzhand.agent import EmbodiedPolicy, PPOConfig, RecurrentPPO
+from jazzhand.amp import JazzAMP
 from jazzhand.embodied_env import EmbodiedJazzEnv, render_audition
 from jazzhand.vec_env import VecEmbodiedEnv
 
@@ -60,7 +61,8 @@ def _update_latest_symlink(parent_dir: str, run_id: str) -> None:
 
 
 def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
-                        steps_per_env: int, obs: np.ndarray, h):
+                        steps_per_env: int, obs: np.ndarray, h,
+                        amp: JazzAMP | None = None, amp_weight: float = 0.0):
     N = envs.n_envs
     obs_buf = np.zeros((steps_per_env, N, envs.obs_dim), dtype=np.float32)
     act_buf = np.zeros((steps_per_env, N, envs.act_dim), dtype=np.float32)
@@ -69,6 +71,7 @@ def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
     done_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     val_buf = np.zeros((steps_per_env, N), dtype=np.float32)
     ep_metrics = []
+    amp_scores = []
 
     for t in range(steps_per_env):
         acts, logps, vals, h = trainer.policy.act_batch(obs, h, deterministic=False)
@@ -84,11 +87,18 @@ def collect_rollout_vec(envs: VecEmbodiedEnv, trainer: RecurrentPPO,
             if d > 0.5:
                 h[:, i, :] = 0.0
                 if "metrics" in infos[i]:
-                    ep_metrics.append(infos[i]["metrics"])
+                    m = infos[i]["metrics"]
+                    ep_metrics.append(m)
+                    if (amp is not None and amp.enabled and amp_weight > 0.0
+                            and m.mode == "discover" and "events" in infos[i]):
+                        s = amp.score(infos[i]["events"])
+                        rew_buf[t, i] += amp_weight * s
+                        amp_scores.append(s)
+                        amp.add_fake(infos[i]["events"])
 
     _, _, last_val, _ = trainer.policy.act_batch(obs, h, deterministic=True)
     return (obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf,
-            last_val, ep_metrics, obs, h)
+            last_val, ep_metrics, obs, h, amp_scores)
 
 
 def make_policy_fn(trainer: RecurrentPPO, deterministic: bool = False):
@@ -118,12 +128,15 @@ def main():
                     default="mixed",
                     help="mixed runs transcription + free-play workers together (no mode-switch shock)")
     ap.add_argument("--groove", choices=list(music.GROOVES), default="ii_v_i_c")
-    ap.add_argument("--transcription", choices=list(music.TRANSCRIPTIONS),
-                    default="evans_comp")
+    ap.add_argument("--transcription", type=str, default="evans_comp")
     ap.add_argument("--bc-prior", type=str, default=None,
                     help="BC pretrained checkpoint (.pt) used to warm-start and KL-anchor RL")
     ap.add_argument("--kl-coef", type=float, default=0.025,
                     help="KL penalty weight toward --bc-prior (0 disables)")
+    ap.add_argument("--midi-dir", type=str, default="data/midis",
+                    help="folder of real jazz .mid files for transcriptions + AMP discriminator")
+    ap.add_argument("--amp-weight", type=float, default=10.0,
+                    help="AMP jazz-style episode reward weight (0 disables)")
     ap.add_argument("--lr", type=float, default=1.5e-4,
                     help="PPO learning rate")
     ap.add_argument("--resume", type=str, default=None,
@@ -140,6 +153,13 @@ def main():
     args = ap.parse_args()
 
     git_sha = _git_short_sha()
+    midi_added = music.register_midi_transcriptions(args.midi_dir)
+    real_corpus = [notes for _, notes in midi_io.load_midi_corpus(args.midi_dir)]
+    amp = JazzAMP(real_corpus, device=args.device) if args.amp_weight > 0 else None
+    if midi_added:
+        print(f"Loaded {len(midi_added)} MIDI transcriptions + "
+              f"{len(real_corpus)} real jazz phrases for AMP from '{args.midi_dir}'")
+
     audition_env = EmbodiedJazzEnv(
         hand="right", groove=args.groove,
         transcription=None, mode="discover",
@@ -148,6 +168,7 @@ def main():
 
     with VecEmbodiedEnv(
         n_envs=args.envs,
+        midi_dir=args.midi_dir,
         hand="right", groove=args.groove,
         transcription=args.transcription, mode="transcribe",
         pyramidal=True,
@@ -246,13 +267,19 @@ def main():
             t0 = time.time()
             n_updates = max(1, args.steps_per_day // steps_per_update)
             stats = {}
+            amp_stats = {}
             day_metrics = []
+            day_amp_scores = []
             for _ in range(n_updates):
                 out = collect_rollout_vec(
-                    envs, trainer, args.rollout_per_env, obs, h)
+                    envs, trainer, args.rollout_per_env, obs, h,
+                    amp=amp, amp_weight=args.amp_weight)
                 stats = trainer.update(*out[:7])
                 day_metrics.extend(out[7])
                 obs, h = out[8], out[9]
+                day_amp_scores.extend(out[10])
+                if amp is not None and amp.enabled:
+                    amp_stats = amp.update(steps=2)
 
             elapsed = time.time() - t0
             sps = (n_updates * steps_per_update) / max(1e-3, elapsed)
@@ -284,14 +311,17 @@ def main():
 
             mean_rew = (float(np.mean([m.total_reward for m in day_metrics]))
                         if day_metrics else 0.0)
+            mean_amp = (float(np.mean(day_amp_scores))
+                        if day_amp_scores else 0.0)
             print(
-                f"Day {day:03d} [{mode:10s} {str(trans or groove)[:14]:14s}]  "
+                f"Day {day:03d} [{mode:6s} {str(trans or groove)[:14]:14s}]  "
                 f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
-                f"train_rew={mean_rew:+.1f}  vf={stats.get('vf_loss', 0):.2f}  "
-                f"kl={stats.get('kl', 0):.2f}  ent={stats.get('entropy', 0):.1f}  "
-                f"aud: onsets={aud.n_onsets} pitches={aud.unique_pitches} "
-                f"vel={aud.mean_velocity:.2f} res={aud.resolutions} "
-                f"novel={aud.novel_motifs} rew={aud.total_reward:+.1f}"
+                f"train={mean_rew:+.1f}  kl={stats.get('kl', 0):.2f}  "
+                f"amp={mean_amp:.2f}  "
+                f"aud: onsets={aud.n_onsets} chords={aud.chords_played} "
+                f"pitches={aud.unique_pitches} vel={aud.mean_velocity:.2f} "
+                f"res={aud.resolutions} novel={aud.novel_motifs} "
+                f"rew={aud.total_reward:+.1f}"
             )
             practice.journal(args.journal, {
                 "run": run_id,
@@ -304,6 +334,7 @@ def main():
                 "sps": round(sps, 1),
                 "train_reward": round(mean_rew, 3),
                 "ppo": stats,
+                "amp": {"mean_score": round(mean_amp, 3), **amp_stats},
                 "audition": dataclasses.asdict(aud),
                 "checkpoint": ckpt_path,
                 "video": mp4,
