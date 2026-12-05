@@ -37,6 +37,34 @@ class Groove:
     name: str
     bpm: float
     chords: list[ChordSpan]
+    key_shift: int = 0   # semitones transposed from base key (0=C, 5=F, 10=Bb, 7=G)
+
+    def transposed(self, semitones: int) -> "Groove":
+        """Return a new Groove transposed by `semitones` (bass kept in 34..49)."""
+        s = semitones % 12
+        if s == 0:
+            return self
+        # Prefer nearest shift (-5..+6) so bass stays in natural upright range
+        signed = s - 12 if s > 6 else s
+        new_chords = []
+        for c in self.chords:
+            bass = []
+            for b in c.bass_line:
+                nb = b + signed
+                while nb < 34:
+                    nb += 12
+                while nb > 49:
+                    nb -= 12
+                bass.append(nb)
+            new_chords.append(ChordSpan(
+                name=f"{c.name}+{s}",
+                beats=c.beats,
+                root_pc=(c.root_pc + s) % 12,
+                chord_pcs=tuple((p + s) % 12 for p in c.chord_pcs),
+                scale_pcs=tuple((p + s) % 12 for p in c.scale_pcs),
+                bass_line=tuple(bass),
+            ))
+        return Groove(f"{self.name}_k{s}", self.bpm, new_chords, key_shift=s)
 
     @property
     def total_beats(self) -> float:
@@ -161,6 +189,22 @@ class Transcription:
     groove: str
     length_beats: float
     notes: list[NoteEvent]
+
+    def transposed(self, semitones: int, lo: int = 53, hi: int = 84) -> "Transcription":
+        """Transpose phrase by semitones, wrapping octaves to stay in [lo, hi]."""
+        s = semitones % 12
+        if s == 0:
+            return self
+        signed = s - 12 if s > 6 else s
+        new_notes = []
+        for ev in self.notes:
+            m = ev.midi + signed
+            while m < lo:
+                m += 12
+            while m > hi:
+                m -= 12
+            new_notes.append(NoteEvent(ev.beat, ev.dur, m, ev.vel))
+        return Transcription(f"{self.name}_k{s}", self.groove, self.length_beats, new_notes)
 
     def target_roll(self, beat: float, midis: np.ndarray,
                     lookahead_beats: float = 1.0,
@@ -306,6 +350,9 @@ class DiscoveryScorer:
         self.last_pitch_set: frozenset[int] = frozenset()
         self.same_set_streak: int = 0
         self.pending_leap_dir: int = 0                      # +1 up / -1 down after >7st leap
+        self.last_finger: int | None = None
+        self.same_finger_streak: int = 0
+        self.finger_counts: list[int] = [0, 0, 0, 0, 0]     # [th, ff, mf, rf, lf]
         self.ep_motifs: Counter = Counter()
         self.last_onset_beat: float = -10.0
         self.onset_count: int = 0
@@ -319,14 +366,17 @@ class DiscoveryScorer:
 
     def step(self, onsets: list[tuple[int, float]], n_keys_down: int,
              effort: float, groove: Groove, beat: float, dt_beats: float,
-             has_contact: bool = False) -> float:
+             has_contact: bool = False, arm_speed: float = 0.0,
+             active_fingers: tuple[int, ...] = ()) -> float:
         r = 0.0
         chord, _ = groove.chord_at(beat)
         chord_set = set(chord.chord_pcs)
         scale_set = set(chord.scale_pcs)
 
-        # 1. Physical control: light effort cost; penalise mashing >4 keys at once
+        # 1. Physical control: quiet arm (discourage dragging 1 finger via arm slide)
+        #    + light effort cost; penalise mashing >4 keys at once
         r -= 0.02 * effort
+        r -= 0.045 * min(arm_speed, 1.5)
         if n_keys_down > 4:
             r -= 0.15 * (n_keys_down - 4)
         # Anti-air-piano: tiny tactile grounding bonus + silence tax after 2 beats
@@ -497,6 +547,31 @@ class DiscoveryScorer:
                     self.novel_motifs += 1
             if ep_c >= 3:
                 ev_r -= 0.25
+
+        # Finger-independence tracking & bonus (gated strictly on musically positive
+        # in-scale events so it cannot be farmed by random flailing):
+        # rewards rolling across thumb/index/middle/ring/pinky instead of dragging 1 finger.
+        if active_fingers:
+            for fi in active_fingers:
+                if 0 <= fi < 5:
+                    self.finger_counts[fi] += 1
+            if len(active_fingers) == 1:
+                cur_f = active_fingers[0]
+                if cur_f == self.last_finger:
+                    self.same_finger_streak += 1
+                else:
+                    self.same_finger_streak = 0
+                    if base_score > 0.0 and (top_pc in scale_set) and self.last_finger is not None:
+                        ev_r += 0.14 * breath_mult * repeat_mult
+                self.last_finger = cur_f
+                if self.same_finger_streak >= 3:
+                    ev_r -= 0.12
+            else:
+                # Multi-finger touch resets single-finger drag streak
+                self.same_finger_streak = 0
+                if base_score > 0.0 and (top_pc in scale_set):
+                    ev_r += 0.14 * breath_mult * repeat_mult
+                self.last_finger = None
 
         self.recent_notes.append((top_m, beat))
         r += ev_r

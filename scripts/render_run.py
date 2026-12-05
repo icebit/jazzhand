@@ -46,6 +46,8 @@ def main():
                     help="render every Nth day if --days is not given")
     ap.add_argument("--mode", choices=["discover", "transcribe"], default="discover")
     ap.add_argument("--groove", choices=list(music.GROOVES), default="ii_v_i_c")
+    ap.add_argument("--key", type=int, default=0,
+                    help="semitone transposition (0=C, 5=F, 10=Bb, 7=G)")
     ap.add_argument("--transcription", choices=list(music.TRANSCRIPTIONS),
                     default="evans_comp")
     ap.add_argument("--stochastic", action="store_true")
@@ -71,11 +73,13 @@ def main():
         groove=args.groove,
         transcription=args.transcription if args.mode == "transcribe" else None,
         mode=args.mode,
+        keys=(args.key,),
         pyramidal=True,
         scorer=music.DiscoveryScorer(),
     )
 
-    suffix = "" if args.mode == "discover" else f"_{args.transcription}"
+    k_sfx = "" if args.key % 12 == 0 else f"_k{args.key % 12}"
+    suffix = ("" if args.mode == "discover" else f"_{args.transcription}") + k_sfx
     for path in ckpts:
         if not os.path.exists(path):
             print(f"Skipping missing {path}")
@@ -89,11 +93,11 @@ def main():
             mp4,
             seed=args.seed,
         )
+        fstr = "/".join(str(int(round(x * 100))) for x in aud.finger_dist)
         print(f"Rendered {mp4}  "
               f"onsets={aud.n_onsets} chords={aud.chords_played} "
-              f"pitches={aud.unique_pitches} vel={aud.mean_velocity:.2f} "
-              f"res={aud.resolutions} novel={aud.novel_motifs} "
-              f"rew={aud.total_reward:+.1f}")
+              f"pitches={aud.unique_pitches} oos={aud.out_of_scale_frac:.0%} "
+              f"f={fstr} rew={aud.total_reward:+.1f}")
 
 
 if __name__ == "__main__":

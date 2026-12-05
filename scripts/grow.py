@@ -143,6 +143,8 @@ def main():
                     default="mixed",
                     help="mixed runs transcription + free-play workers together (no mode-switch shock)")
     ap.add_argument("--groove", choices=list(music.GROOVES), default="ii_v_i_c")
+    ap.add_argument("--keys", type=int, nargs="+", default=[0, 5, 10, 7],
+                    help="semitone transpositions to train across (default: 0 5 10 7 = C, F, Bb, G)")
     ap.add_argument("--transcription", type=str, default="evans_comp")
     ap.add_argument("--bc-prior", type=str, default=None,
                     help="BC pretrained checkpoint (.pt) used to warm-start and KL-anchor RL")
@@ -184,6 +186,7 @@ def main():
     with VecEmbodiedEnv(
         n_envs=args.envs,
         midi_dir=args.midi_dir,
+        keys=tuple(args.keys),
         hand="right", groove=args.groove,
         transcription=args.transcription, mode="transcribe",
         pyramidal=True,
@@ -259,11 +262,16 @@ def main():
                     if wi < n_trans:
                         tn = trans_names[(d_idx + wi) % len(trans_names)]
                         gr = music.TRANSCRIPTIONS[tn].groove
-                        worker_cfgs.append(("transcribe", gr, tn))
+                        # Transpose native phrases across all active keys; keep raw MIDI
+                        # phrases in their original key (0) so chord masks don't mismatch.
+                        t_keys = tuple(args.keys) if tn in (
+                            "evans_comp", "guide_line", "dorian_motif", "shell_stabs"
+                        ) else (0,)
+                        worker_cfgs.append(("transcribe", gr, tn, t_keys))
                         used_t.append(tn)
                     else:
                         gr = "dorian_dm" if (wi % 3 == 2) else "ii_v_i_c"
-                        worker_cfgs.append(("discover", gr, None))
+                        worker_cfgs.append(("discover", gr, None, tuple(args.keys)))
                 envs.set_worker_modes(worker_cfgs)
                 mode_ids = np.array(
                     [1 if c[0] == "transcribe" else 0 for c in worker_cfgs],
@@ -314,9 +322,10 @@ def main():
                 "mode": mode, "groove": groove, "transcription": trans,
             })
 
-            # Always audition in FREE-PLAY discover mode (both deterministic + stochastic
-            # tripwire so any train-vs-eval noise gap shows up immediately!)
-            audition_env.set_mode("discover", groove=args.groove, transcription=None)
+            # Always audition in FREE-PLAY discover mode: C major (key 0) +
+            # a rotated non-C key (if training multi-key) + stochastic tripwire
+            audition_env.set_mode("discover", groove=args.groove,
+                                  transcription=None, keys=(0,))
             det_aud = not args.stochastic_audition
             if args.no_render:
                 a_obs, _ = audition_env.reset(seed=100)
@@ -334,7 +343,24 @@ def main():
                     mp4, seed=100,
                 )
 
+            # Transposed-key audition check (verifies true harmony reading, not C-only memory)
+            alt_keys = [k for k in args.keys if k % 12 != 0]
+            aud_alt = None
+            if alt_keys:
+                alt_k = alt_keys[d_idx % len(alt_keys)]
+                audition_env.set_mode("discover", groove=args.groove,
+                                      transcription=None, keys=(alt_k,))
+                a_obs, _ = audition_env.reset(seed=102)
+                alt_pfn = make_policy_fn(trainer, deterministic=True)
+                done = False
+                while not done:
+                    a_obs, _, term, trunc, _ = audition_env.step(alt_pfn(a_obs))
+                    done = term or trunc
+                aud_alt = audition_env.metrics()
+
             # Fast stochastic audition tripwire (physics only, ~0.2s)
+            audition_env.set_mode("discover", groove=args.groove,
+                                  transcription=None, keys=(0,))
             a_obs, _ = audition_env.reset(seed=101)
             s_pfn = make_policy_fn(trainer, deterministic=False)
             done = False
@@ -347,14 +373,18 @@ def main():
                         if day_metrics else 0.0)
             mean_amp = (float(np.mean(day_amp_scores))
                         if day_amp_scores else 0.0)
+            alt_str = (f" k{aud_alt.key_shift}={aud_alt.total_reward:+.1f}"
+                       f"(oos={aud_alt.out_of_scale_frac:.0%})"
+                       if aud_alt is not None else "")
+            fstr = "/".join(str(int(round(x * 100))) for x in aud.finger_dist)
             print(
                 f"Day {day:03d} [{mode:6s} {str(trans or groove)[:14]:14s}]  "
                 f"steps={trainer.total_steps:,}  {sps:.0f} sps  "
                 f"kl={stats.get('kl', 0):.2f}  lstd={stats.get('mean_logstd', 0):.2f}  "
-                f"clip={stats.get('clip_frac', 0):.2f}  amp={mean_amp:.2f}  "
-                f"aud: det={aud.total_reward:+.1f} sto={aud_sto.total_reward:+.1f} "
+                f"amp={mean_amp:.2f}  "
+                f"aud: C={aud.total_reward:+.1f} sto={aud_sto.total_reward:+.1f}{alt_str} "
                 f"on={aud.n_onsets} ch={aud.chords_played} "
-                f"oos={aud.out_of_scale_frac:.0%} vel={aud.mean_velocity:.2f}"
+                f"oos={aud.out_of_scale_frac:.0%} f={fstr}"
             )
             practice.journal(args.journal, {
                 "run": run_id,
@@ -362,6 +392,7 @@ def main():
                 "day": day,
                 "mode": mode,
                 "groove": groove,
+                "keys": list(args.keys),
                 "transcription": trans,
                 "total_steps": trainer.total_steps,
                 "sps": round(sps, 1),
@@ -369,6 +400,7 @@ def main():
                 "ppo": stats,
                 "amp": {"mean_score": round(mean_amp, 3), **amp_stats},
                 "audition": dataclasses.asdict(aud),
+                "audition_alt_key": dataclasses.asdict(aud_alt) if aud_alt else None,
                 "audition_stochastic": dataclasses.asdict(aud_sto),
                 "checkpoint": ckpt_path,
                 "video": mp4,

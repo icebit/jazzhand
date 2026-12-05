@@ -39,8 +39,12 @@ def _worker(conn, kwargs: dict):
                     obs, _ = env.reset()
                 conn.send((obs, rew, done, info))
             elif cmd == "set_mode":
-                mode, groove, trans = payload
-                env.set_mode(mode, groove=groove, transcription=trans)
+                if len(payload) == 4:
+                    mode, groove, trans, keys = payload
+                else:
+                    mode, groove, trans = payload
+                    keys = None
+                env.set_mode(mode, groove=groove, transcription=trans, keys=keys)
                 conn.send(True)
             elif cmd == "close":
                 break
@@ -69,17 +73,18 @@ class VecEmbodiedEnv:
         self.obs_dim, self.act_dim = dims[0]
 
     def set_mode(self, mode: str, groove: str | None = None,
-                 transcription: str | None = None) -> None:
+                 transcription: str | None = None,
+                 keys: tuple[int, ...] | list[int] | None = None) -> None:
         for p in self._parents:
-            p.send(("set_mode", (mode, groove, transcription)))
+            p.send(("set_mode", (mode, groove, transcription, keys)))
         for p in self._parents:
             p.recv()
 
-    def set_worker_modes(self, configs: list[tuple[str, str | None, str | None]]) -> None:
-        """Assign each parallel worker its own (mode, groove, transcription)."""
+    def set_worker_modes(self, configs: list[tuple]) -> None:
+        """Assign each parallel worker its own (mode, groove, transcription[, keys])."""
         for i, p in enumerate(self._parents):
-            mode, groove, trans = configs[i % len(configs)]
-            p.send(("set_mode", (mode, groove, trans)))
+            cfg = configs[i % len(configs)]
+            p.send(("set_mode", cfg))
         for p in self._parents:
             p.recv()
 

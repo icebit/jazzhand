@@ -138,7 +138,27 @@ def main():
     assert res["musical comp+line"][1] > res["ping-pong 2 voicings"][1], "musical mix must beat ping-pong"
     assert res["wrong notes only"][0] < 0.0 and res["wrong notes only"][1] < 0.0, "wrong notes must be < 0"
     assert res["silence"][0] < 0.0 and res["silence"][1] < 0.0, "silence must be < 0"
-    print("\nALL SCORER PROBE ASSERTIONS PASSED!")
+
+    # Technique probe: 5-finger quiet-arm scale must beat 1-finger pinky-drag scale
+    g = music.GROOVES["ii_v_i_c"]
+    dt_b = 0.02 / (60.0 / g.bpm)
+    scale_notes = [60, 62, 64, 65, 67, 69, 71, 72, 71, 69, 67, 65, 64, 62, 60, 62]
+    sc_5f = music.DiscoveryScorer(); sc_5f.reset_episode()
+    sc_1f = music.DiscoveryScorer(); sc_1f.reset_episode()
+    r_5f = r_1f = 0.0
+    ev_map = {_beat_to_step(i * 0.5): (scale_notes[i % len(scale_notes)], i % 5) for i in range(32)}
+    for step in range(500):
+        b = step * dt_b
+        if step in ev_map:
+            m, f5 = ev_map[step]
+            r_5f += sc_5f.step([(m, 0.58)], 1, 0.05, g, b, dt_b, True, arm_speed=0.02, active_fingers=(f5,))
+            r_1f += sc_1f.step([(m, 0.58)], 1, 0.05, g, b, dt_b, True, arm_speed=0.35, active_fingers=(4,))
+        else:
+            r_5f += sc_5f.step([], 0, 0.03, g, b, dt_b, True, arm_speed=0.01)
+            r_1f += sc_1f.step([], 0, 0.03, g, b, dt_b, True, arm_speed=0.30)
+    print(f"\n5-finger quiet arm: {r_5f:+.2f} vs 1-finger pinky-drag: {r_1f:+.2f}")
+    assert r_5f > r_1f + 5.0, "5-finger quiet arm must decisively beat pinky-drag"
+    print("ALL SCORER PROBE ASSERTIONS PASSED!")
 
 
 if __name__ == "__main__":

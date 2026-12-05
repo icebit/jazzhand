@@ -41,6 +41,7 @@ class EpisodeMetrics:
     mode: str
     groove: str
     transcription: str | None
+    key_shift: int
     total_reward: float
     n_onsets: int
     unique_pitches: int
@@ -50,6 +51,7 @@ class EpisodeMetrics:
     novel_motifs: int
     out_of_scale_frac: float
     clipped_action_frac: float
+    finger_dist: list[float]     # usage share [th, ff, mf, rf, lf]
     mean_effort: float
 
 
@@ -64,6 +66,7 @@ class EmbodiedJazzEnv:
         groove: str = "ii_v_i_c",
         transcription: str | None = "evans_comp",
         mode: str = "discover",
+        keys: tuple[int, ...] | list[int] = (0,),
         episode_beats: float = 16.0,
         pyramidal: bool = True,
         scorer: music.DiscoveryScorer | None = None,
@@ -74,10 +77,17 @@ class EmbodiedJazzEnv:
         self.hand = "rh" if hand == "right" else "lh"
         self.lo, self.hi = lo, hi
         self.mode = mode
+        self.keys = tuple(int(k) % 12 for k in keys) or (0,)
+        self.key_shift = self.keys[0]
         self.episode_beats = episode_beats
-        self.groove = music.GROOVES[groove]
-        self.transcription = (music.TRANSCRIPTIONS[transcription]
-                              if transcription is not None else None)
+        self.base_groove = music.GROOVES[groove]
+        self.base_transcription = (music.TRANSCRIPTIONS[transcription]
+                                   if transcription is not None else None)
+        self.groove = self.base_groove.transposed(self.key_shift)
+        self.transcription = (
+            self.base_transcription.transposed(self.key_shift, lo, hi)
+            if self.base_transcription is not None else None
+        )
         self.scorer = scorer if scorer is not None else music.DiscoveryScorer()
         self.rng = np.random.default_rng(seed)
 
@@ -124,6 +134,7 @@ class EmbodiedJazzEnv:
                 self.hand_vadr.append(self.m.jnt_dofadr[j])
         self.hand_qadr = np.array(self.hand_qadr)
         self.hand_vadr = np.array(self.hand_vadr)
+        self.slide_x_vadr = int(self.m.jnt_dofadr[self.m.joint(f"{self.hand}_slide_x").id])
 
         self.tip_sites = [self.scene.tip_site(self.hand, f) for f in scene.FINGERS]
         self.key_pos = np.array([k.press_point for k in self.scene.layout], dtype=np.float64)
@@ -181,13 +192,27 @@ class EmbodiedJazzEnv:
         return np.clip(u, self.lo_ctrl + margin, self.hi_ctrl - margin)
 
     def set_mode(self, mode: str, groove: str | None = None,
-                 transcription: str | None = None) -> None:
+                 transcription: str | None = None,
+                 keys: tuple[int, ...] | list[int] | None = None) -> None:
         assert mode in ("transcribe", "discover")
         self.mode = mode
         if groove is not None:
-            self.groove = music.GROOVES[groove]
+            self.base_groove = music.GROOVES[groove]
         if transcription is not None:
-            self.transcription = music.TRANSCRIPTIONS[transcription]
+            self.base_transcription = music.TRANSCRIPTIONS[transcription]
+        elif mode == "discover":
+            self.base_transcription = None
+        if keys is not None:
+            self.keys = tuple(int(k) % 12 for k in keys) or (0,)
+        self._apply_key(self.keys[0])
+
+    def _apply_key(self, shift: int) -> None:
+        self.key_shift = int(shift) % 12
+        self.groove = self.base_groove.transposed(self.key_shift)
+        self.transcription = (
+            self.base_transcription.transposed(self.key_shift, self.lo, self.hi)
+            if self.base_transcription is not None else None
+        )
 
     def action_to_target(self, a_hand: np.ndarray) -> np.ndarray:
         """Piecewise map a_hand in [-1, 1] around u_neutral -> [lo_ctrl, hi_ctrl]."""
@@ -208,6 +233,10 @@ class EmbodiedJazzEnv:
     def reset(self, *, seed: int | None = None, options=None):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
+        if len(self.keys) > 1:
+            self._apply_key(int(self.rng.choice(self.keys)))
+        else:
+            self._apply_key(self.keys[0])
         mujoco.mj_resetData(self.m, self.d)
         self.tracker.reset()
         self.scorer.reset_episode()
@@ -337,17 +366,25 @@ class EmbodiedJazzEnv:
         self.d.ctrl[self.acts] = self.u_cur
 
         onsets: list[tuple[int, float]] = []
+        active_fingers_set: set[int] = set()
         sub_dt = self.m.opt.timestep
         for _ in range(CONTROL_SUBSTEPS):
             mujoco.mj_step(self.m, self.d)
             self.t += sub_dt
-            onsets.extend(self.tracker.step(self.d, self.t, sub_dt, self.pedal))
+            sub_on = self.tracker.step(self.d, self.t, sub_dt, self.pedal)
+            if sub_on:
+                onsets.extend(sub_on)
+                tac_sub = self.tactile.read(self.d)
+                for fi in range(5):
+                    if tac_sub[fi, 2] > 0.015 or tac_sub[fi, 0] > 0.5 or tac_sub[fi, 1] > 0.5:
+                        active_fingers_set.add(fi)
 
         spb = 60.0 / self.groove.bpm
         dt_beats = self.dt / spb
         self.beat = self.t / spb
 
         effort = float(np.mean(np.abs(self.d.actuator_force[self.acts]) / self.frange))
+        arm_speed = float(abs(self.d.qvel[self.slide_x_vadr]))
         self._efforts.append(effort)
         for m, v in onsets:
             self._pitches.add(m)
@@ -361,7 +398,8 @@ class EmbodiedJazzEnv:
             has_contact = bool(self.tactile.read(self.d)[:, 2].max() > 0.01)
             reward = self.scorer.step(
                 onsets, n_down, effort, self.groove, self.beat, dt_beats,
-                has_contact=has_contact)
+                has_contact=has_contact, arm_speed=arm_speed,
+                active_fingers=tuple(sorted(active_fingers_set)))
 
         # Penalise high-frequency action jitter/shaking so gestures stay fluid
         jerk = float(np.mean((a - self.prev_action) ** 2))
@@ -391,12 +429,16 @@ class EmbodiedJazzEnv:
     def metrics(self) -> EpisodeMetrics:
         oos_frac = (self.scorer.out_of_scale_count / self.scorer.onset_count
                     if self.scorer.onset_count > 0 else 0.0)
+        fc = self.scorer.finger_counts
+        ftot = sum(fc)
+        fdist = [round(c / ftot, 2) for c in fc] if ftot > 0 else [0.0] * 5
         return EpisodeMetrics(
             mode=self.mode,
             groove=self.groove.name,
             transcription=(self.transcription.name
                            if self.mode == "transcribe" and self.transcription
                            else None),
+            key_shift=self.key_shift,
             total_reward=round(self._ep_reward, 3),
             n_onsets=len(self._velocities),
             unique_pitches=len(self._pitches),
@@ -408,6 +450,7 @@ class EmbodiedJazzEnv:
             out_of_scale_frac=round(float(oos_frac), 3),
             clipped_action_frac=round(float(np.mean(self._clipped_fracs))
                                       if self._clipped_fracs else 0.0, 3),
+            finger_dist=fdist,
             mean_effort=round(float(np.mean(self._efforts))
                               if self._efforts else 0.0, 3),
         )
