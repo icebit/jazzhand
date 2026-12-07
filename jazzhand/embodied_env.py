@@ -69,6 +69,7 @@ class EmbodiedJazzEnv:
         keys: tuple[int, ...] | list[int] = (0,),
         episode_beats: float = 16.0,
         pyramidal: bool = True,
+        egocentric_obs: bool = False,
         scorer: music.DiscoveryScorer | None = None,
         seed: int = 0,
     ):
@@ -77,6 +78,7 @@ class EmbodiedJazzEnv:
         self.hand = "rh" if hand == "right" else "lh"
         self.lo, self.hi = lo, hi
         self.mode = mode
+        self.egocentric_obs = egocentric_obs
         self.keys = tuple(int(k) % 12 for k in keys) or (0,)
         self.key_shift = self.keys[0]
         self.episode_beats = episode_beats
@@ -292,10 +294,20 @@ class EmbodiedJazzEnv:
             upcoming = np.zeros(self.n_keys, dtype=np.float32)
             has_ref = np.array([0.0], dtype=np.float32)
 
-        return np.concatenate([
+        parts = [
             qpos, qvel, u_norm, np.array([self.pedal], dtype=np.float32),
-            tac, depths, sounding, band, has_ref, active, upcoming,
-        ])
+            tac, depths, sounding, band,
+        ]
+        if self.egocentric_obs:
+            # 3D fingertip positions + vector from each fingertip to its nearest key
+            # (5*3 + 5*3 = 30 floats) so all 5 fingers have direct spatial awareness.
+            tips = np.array([self.d.site_xpos[s] for s in self.tip_sites], dtype=np.float32)
+            diff = self.key_pos[None, :, :].astype(np.float32) - tips[:, None, :]
+            nearest_idx = np.argmin(np.sum(diff ** 2, axis=-1), axis=-1)
+            nearest_vec = diff[np.arange(len(self.tip_sites)), nearest_idx]
+            parts.extend([tips.ravel(), (nearest_vec * 10.0).ravel()])
+        parts.extend([has_ref, active, upcoming])
+        return np.concatenate(parts)
 
     def _transcribe_reward(self, onsets: list[tuple[int, float]],
                            effort: float) -> float:

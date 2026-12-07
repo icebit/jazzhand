@@ -7,3 +7,5 @@ MUJOCO_LOG.TXT
 .DS_Store
 archive/
 checkpoints/
+data/pijama/
+data/embodied_shards/
