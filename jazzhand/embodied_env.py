@@ -300,14 +300,31 @@ class EmbodiedJazzEnv:
         ]
         if self.egocentric_obs:
             # 3D fingertip positions + vector from each fingertip to its nearest key
-            # (5*3 + 5*3 = 30 floats) so all 5 fingers have direct spatial awareness.
+            # (5*3 + 5*3 = 30 floats) + 32-key harmony projection (chord + scale = 64 floats)
             tips = np.array([self.d.site_xpos[s] for s in self.tip_sites], dtype=np.float32)
             diff = self.key_pos[None, :, :].astype(np.float32) - tips[:, None, :]
             nearest_idx = np.argmin(np.sum(diff ** 2, axis=-1), axis=-1)
             nearest_vec = diff[np.arange(len(self.tip_sites)), nearest_idx]
-            parts.extend([tips.ravel(), (nearest_vec * 10.0).ravel()])
+            pcs = self.reader.midis % 12
+            key_chord = band[:12][pcs]
+            key_scale = band[12:24][pcs]
+            parts.extend([tips.ravel(), (nearest_vec * 10.0).ravel(),
+                          key_chord, key_scale])
         parts.extend([has_ref, active, upcoming])
         return np.concatenate(parts)
+
+    def harmony_mask_indices(self) -> np.ndarray:
+        """Indices in obs corresponding to harmonic context (excluding beat phase),
+        used for Classifier-Free Guidance (CFG) harmony dropout."""
+        # band starts right after qpos + qvel + u_norm + pedal + tac + depths + sounding
+        offset = (len(self.hand_qadr) + len(self.hand_vadr) + self.n_act + 1
+                  + 15 + self.n_keys + self.n_keys)
+        idx = list(range(offset, offset + 24))   # chord_mask (12) + scale_mask (12)
+        if self.egocentric_obs:
+            # After band(30) + tips(15) + nearest_vec(15) -> key_chord(n_keys) + key_scale(n_keys)
+            k_off = offset + 30 + 30
+            idx.extend(range(k_off, k_off + 2 * self.n_keys))
+        return np.array(idx, dtype=np.int64)
 
     def _transcribe_reward(self, onsets: list[tuple[int, float]],
                            effort: float) -> float:

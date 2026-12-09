@@ -131,18 +131,35 @@ class EmbodiedJazzTransformer(nn.Module):
 
     @torch.no_grad()
     def sample_chunk(self, obs_history: torch.Tensor, steps: int = 8,
-                     temp: float = 0.75) -> np.ndarray:
-        """Integrate flow from noise -> (chunk_size, act_dim) smooth action chunk."""
+                     temp: float = 0.75,
+                     uncond_history: torch.Tensor | None = None,
+                     cfg_scale: float = 1.0) -> np.ndarray:
+        """Integrate flow from noise -> (chunk_size, act_dim) smooth action chunk.
+
+        When `uncond_history` is provided and `cfg_scale > 1.0`, applies
+        Classifier-Free Guidance: v = v_uncond + cfg_scale * (v_cond - v_uncond)
+        to lock free-play phrasing tightly onto the live backing harmony.
+        """
         self.eval()
-        S = obs_history.shape[1]
-        if S > self.max_tokens:
+        if obs_history.shape[1] > self.max_tokens:
             obs_history = obs_history[:, -self.max_tokens:, :]
-        ctx = self.encode_context(obs_history)[:, -1, :]   # (1, d_model)
-        x = torch.randn(1, self.chunk_dim, device=ctx.device) * temp
+        ctx_c = self.encode_context(obs_history)[:, -1, :]
+        use_cfg = (uncond_history is not None and cfg_scale > 1.0)
+        if use_cfg:
+            if uncond_history.shape[1] > self.max_tokens:
+                uncond_history = uncond_history[:, -self.max_tokens:, :]
+            ctx_u = self.encode_context(uncond_history)[:, -1, :]
+
+        x = torch.randn(1, self.chunk_dim, device=ctx_c.device) * temp
         dt = 1.0 / steps
         for i in range(steps):
-            t = torch.full((1,), i * dt, device=ctx.device)
-            v = self.predict_velocity(x, t, ctx)
+            t = torch.full((1,), i * dt, device=ctx_c.device)
+            v_c = self.predict_velocity(x, t, ctx_c)
+            if use_cfg:
+                v_u = self.predict_velocity(x, t, ctx_u)
+                v = v_u + cfg_scale * (v_c - v_u)
+            else:
+                v = v_c
             x = x + dt * v
         return torch.clamp(x, -1.0, 1.0).view(self.chunk_size, self.act_dim).cpu().numpy()
 

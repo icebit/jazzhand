@@ -62,8 +62,10 @@ def load_shards(shard_dir: str) -> tuple[np.ndarray, np.ndarray]:
 
 
 def make_chunk_policy_fn(model: EmbodiedJazzTransformer, device: str,
-                         temp: float = 0.70, steps: int = 8):
-    """Wraps EmbodiedJazzTransformer for step-by-step MuJoCo audition rollouts."""
+                         temp: float = 0.65, steps: int = 8,
+                         harmony_idx: np.ndarray | None = None,
+                         cfg_scale: float = 2.5):
+    """Wraps EmbodiedJazzTransformer with optional Harmony CFG for auditions."""
     C = model.chunk_size
     state = {"obs_hist": [], "buf": None, "ptr": C}
 
@@ -71,8 +73,16 @@ def make_chunk_policy_fn(model: EmbodiedJazzTransformer, device: str,
         if state["ptr"] >= C:
             state["obs_hist"].append(obs.astype(np.float32))
             seq = np.stack(state["obs_hist"][-model.max_tokens:], axis=0)
-            x = torch.as_tensor(seq[None], dtype=torch.float32, device=device)
-            state["buf"] = model.sample_chunk(x, steps=steps, temp=temp)
+            x_c = torch.as_tensor(seq[None], dtype=torch.float32, device=device)
+            x_u = None
+            if harmony_idx is not None and cfg_scale > 1.0:
+                seq_u = seq.copy()
+                seq_u[:, harmony_idx] = 0.0
+                x_u = torch.as_tensor(seq_u[None], dtype=torch.float32, device=device)
+            state["buf"] = model.sample_chunk(
+                x_c, steps=steps, temp=temp,
+                uncond_history=x_u, cfg_scale=cfg_scale,
+            )
             state["ptr"] = 0
         a = state["buf"][state["ptr"]]
         state["ptr"] += 1
@@ -91,8 +101,12 @@ def main():
     ap.add_argument("--n-layers", type=int, default=6)
     ap.add_argument("--ref-dropout", type=float, default=0.50,
                     help="fraction of training episodes with reference channel masked to 0")
+    ap.add_argument("--harmony-dropout", type=float, default=0.15,
+                    help="fraction of training episodes with harmony masked for CFG")
+    ap.add_argument("--cfg-scale", type=float, default=2.5,
+                    help="Harmony Classifier-Free Guidance scale during free-play auditions")
     ap.add_argument("--eval-every", type=int, default=20)
-    ap.add_argument("--temp", type=float, default=0.70,
+    ap.add_argument("--temp", type=float, default=0.65,
                     help="Flow-Matching sampling temperature during free-play auditions")
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--run-name", type=str, default=None)
@@ -134,6 +148,7 @@ def main():
         mode="discover", keys=(0,), pyramidal=True, egocentric_obs=True,
     )
     ref_dim = 1 + 2 * aud_env.n_keys   # [has_ref, active, upcoming] at tail of obs
+    harmony_idx = aud_env.harmony_mask_indices()
     rng = np.random.default_rng(0)
 
     for ep in range(1, args.epochs + 1):
@@ -146,9 +161,13 @@ def main():
             ob = obs_tok[idx].copy()
             ac = act_chk[idx]
             # Reference dropout: 50% of batch masks out ref channel -> free improvisation
-            drop_mask = rng.random(len(idx)) < args.ref_dropout
-            if np.any(drop_mask):
-                ob[drop_mask, :, -ref_dim:] = 0.0
+            drop_ref = rng.random(len(idx)) < args.ref_dropout
+            if np.any(drop_ref):
+                ob[drop_ref, :, -ref_dim:] = 0.0
+            # Harmony dropout (only when ref is also dropped) -> enables Harmony CFG!
+            drop_harm = drop_ref & (rng.random(len(idx)) < args.harmony_dropout)
+            if np.any(drop_harm):
+                ob[np.ix_(drop_harm, np.arange(S), harmony_idx)] = 0.0
 
             ob_t = torch.as_tensor(ob, dtype=torch.float32, device=device)
             ac_t = torch.as_tensor(ac, dtype=torch.float32, device=device)
@@ -166,10 +185,16 @@ def main():
 
         if ep % args.eval_every == 0 or ep == args.epochs:
             ckpt = os.path.join(ckpt_dir, f"epoch_{ep:03d}.pt")
-            model.save(ckpt, meta={"epoch": ep, "flow_mse": float(np.mean(losses))})
+            model.save(ckpt, meta={
+                "epoch": ep, "flow_mse": float(np.mean(losses)),
+                "harmony_idx": harmony_idx.tolist(),
+            })
 
             aud_env.set_mode("discover", groove="ii_v_i_c", transcription=None, keys=(0,))
-            pfn = make_chunk_policy_fn(model, device=device, temp=args.temp)
+            pfn = make_chunk_policy_fn(
+                model, device=device, temp=args.temp,
+                harmony_idx=harmony_idx, cfg_scale=args.cfg_scale,
+            )
             if args.no_render:
                 o, _ = aud_env.reset(seed=100)
                 done = False

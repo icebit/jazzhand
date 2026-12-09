@@ -45,32 +45,55 @@ def _smooth(a, b, s):
     return a + (b - a) * s
 
 
+# Real jazz chord templates: (quality_name, chord_intervals, scale_intervals)
+_CHORD_TEMPLATES = [
+    ("maj7", (0, 4, 7, 11), (0, 2, 4, 5, 7, 9, 11)),
+    ("m7",   (0, 3, 7, 10), (0, 2, 3, 5, 7, 9, 10)),
+    ("dom7", (0, 4, 7, 10), (0, 2, 4, 5, 7, 9, 10)),
+    ("m7b5", (0, 3, 6, 10), (0, 2, 3, 5, 6, 8, 10)),
+    ("dim7", (0, 3, 6, 9),  (0, 2, 3, 5, 6, 8, 9, 11)),
+]
+
+
 def _infer_groove(all_notes: list[tuple[float, float, int, float]],
                   b0: float, length_beats: float = 16.0,
                   bpm: float = 100.0) -> music.Groove:
-    """Infer real per-2-beat chord & scale pitch classes from the full MIDI window."""
+    """Snap each 2-beat PiJAMA window to the best real jazz chord template."""
     chords = []
     for seg in range(int(length_beats // 2)):
         s0 = b0 + seg * 2.0
         s1 = s0 + 2.0
         win = [n for n in all_notes if s0 - 0.1 <= n[0] < s1]
         if not win:
-            chords.append(music.ChordSpan("N", 2.0, 0, (0, 4, 7, 11),
-                                          (0, 2, 4, 5, 7, 9, 11), (36, 43)))
+            prev = chords[-1] if chords else music.ChordSpan(
+                "Cmaj7", 2.0, 0, (0, 4, 7, 11), (0, 2, 4, 5, 7, 9, 11), (36, 43))
+            chords.append(prev)
             continue
-        # Weight low/sustained notes slightly higher for chord-tone estimation
-        pc_w: Counter = Counter()
+        pc_w = np.zeros(12, dtype=np.float64)
         low_notes = []
         for _b, dur, m, _v in win:
-            pc_w[m % 12] += 1.0 + min(dur, 2.0) + (0.8 if m < 60 else 0.0)
+            pc_w[m % 12] += 1.0 + min(dur, 2.0) + (1.2 if m < 60 else 0.0)
             if m < 60:
                 low_notes.append(m)
-        ranked = [pc for pc, _ in pc_w.most_common(7)]
-        chord_pcs = tuple(ranked[:4])
-        scale_pcs = tuple(ranked[:7])
-        root = (min(low_notes) % 12) if low_notes else chord_pcs[0]
-        bass = (min(low_notes), min(low_notes)) if low_notes else (36 + root, 36 + root)
-        chords.append(music.ChordSpan("real", 2.0, root, chord_pcs, scale_pcs, bass))
+        bass_pc = (min(low_notes) % 12) if low_notes else -1
+
+        best_sc = -1e9
+        best_span = None
+        for root in range(12):
+            for qname, c_iv, s_iv in _CHORD_TEMPLATES:
+                c_pcs = tuple((root + x) % 12 for x in c_iv)
+                s_pcs = tuple((root + x) % 12 for x in s_iv)
+                sc = (1.6 * sum(pc_w[p] for p in c_pcs)
+                      + 0.6 * sum(pc_w[p] for p in s_pcs if p not in c_pcs)
+                      - 1.4 * sum(pc_w[p] for p in range(12) if p not in s_pcs))
+                if root == bass_pc:
+                    sc += 2.0
+                if sc > best_sc:
+                    best_sc = sc
+                    bass_m = min(low_notes) if low_notes else (36 + root)
+                    best_span = music.ChordSpan(
+                        f"{qname}_{root}", 2.0, root, c_pcs, s_pcs, (bass_m, bass_m))
+        chords.append(best_span)
     return music.Groove("pijama_real", bpm, chords)
 
 
@@ -143,10 +166,10 @@ def _worker_build(args_tuple):
         if len(raw) < 40:
             continue
         max_b = max(n[0] for n in raw)
-        # Sample up to 3 well-spaced 16-beat windows per MIDI track
+        # Sample up to 6 well-spaced 16-beat windows per MIDI track
         if max_b < 20.0:
             continue
-        starts = rng.uniform(4.0, max(4.1, max_b - 18.0), size=3)
+        starts = rng.uniform(4.0, max(4.1, max_b - 18.0), size=6)
         for b0 in starts:
             if len(episodes) >= target_count:
                 break
@@ -154,6 +177,13 @@ def _worker_build(args_tuple):
             rh = midi_io._fit_rh_window(win_all, lo=env.lo, hi=env.hi, max_span=11)
             hits = _group_hits(rh)
             if not (10 <= len(hits) <= 44):
+                continue
+
+            groove = _infer_groove(raw, b0, length_beats=16.0, bpm=96.0)
+            # Filter out noisy/atonal slices so training harmony alignment is razor-clean
+            in_sc = sum(1 for b, _, m, _ in rh
+                        if (m % 12) in groove.chord_at(b)[0].scale_pcs)
+            if in_sc / max(1, len(rh)) < 0.72:
                 continue
 
             attempted += 1
@@ -172,7 +202,6 @@ def _worker_build(args_tuple):
                 plans.append(p)
                 prev_u = p.u_press
 
-            groove = _infer_groove(raw, b0, length_beats=16.0, bpm=96.0)
             trans = music.Transcription(
                 name="pijama", groove="pijama_real", length_beats=16.0,
                 notes=[music.NoteEvent(b, d, m, v) for b, d, m, v in rh],
